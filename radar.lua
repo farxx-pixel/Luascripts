@@ -1,4 +1,4 @@
--- Luau | radar.lua v12 | Steal an Egg (Strict Base Filter + Native Drop)
+-- Luau | radar.lua v13 | Steal an Egg (Strict Prompt Filter + Zone Check)
 local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
 local TeleportService = game:GetService("TeleportService")
@@ -351,7 +351,6 @@ task.spawn(function()
 	index_ready = true
 end)
 
--- EXACT BASE DETECTION FROM DUMP
 local function is_in_base(model)
 	local curr = model
 	while curr and curr ~= workspace and curr ~= game do
@@ -362,6 +361,46 @@ local function is_in_base(model)
 		curr = curr.Parent
 	end
 	return false
+end
+
+local function is_near_safe_zone(pos)
+	local safe_part = workspace:FindFirstChild("SAFE_ZONE", true) or workspace:FindFirstChild("SafeZone", true)
+	if safe_part then
+		local sp = pos_of(safe_part)
+		if sp and (pos - sp).Magnitude < 100 then
+			return true
+		end
+	end
+	return false
+end
+
+local function get_prompt_pos(p)
+	local par = p.Parent
+	if par and par:IsA("BasePart") then return par.Position end
+	if par and par:IsA("Attachment") then return par.WorldPosition end
+	if par and par:IsA("Model") then return pos_of(par) end
+	return nil
+end
+
+local function get_steal_prompt(root, pos)
+	for _, d in ipairs(root:GetDescendants()) do
+		if d:IsA("ProximityPrompt") and d.Enabled and (d.Name == "CarryAreaEgg" or d.ActionText:lower():find("steal")) then
+			return d
+		end
+	end
+	local best_p, best_d
+	for p in pairs(prompts) do
+		if p:IsDescendantOf(workspace) and p.Enabled and (p.Name == "CarryAreaEgg" or p.ActionText:lower():find("steal")) then
+			local pp = get_prompt_pos(p)
+			if pp then
+				local dist = (pp - pos).Magnitude
+				if dist < 30 and (not best_d or dist < best_d) then
+					best_p, best_d = p, dist
+				end
+			end
+		end
+	end
+	return best_p
 end
 
 local function scan_eggs()
@@ -395,12 +434,19 @@ local function scan_eggs()
 		e.text = table.concat(texts, " ")
 		e.holder = holder_of(e.root)
 		e.egg = match_egg(e.text)
-		e.prompt = e.root:FindFirstChildWhichIsA("ProximityPrompt", true)
 		e.pos = pos_of(e.root)
 		
-		-- Dump reveals player bases are entirely within "Plots" and "PlacedEggRenders"
-		if not e.pos or is_in_base(e.root) then 
+		local in_base = is_in_base(e.root)
+		local steal_prompt = nil
+		if e.pos and not in_base then
+			steal_prompt = get_steal_prompt(e.root, e.pos)
+		end
+		
+		-- Discard if not in a valid position, inside a base, missing the Steal prompt, or near the Safe Zone
+		if not e.pos or in_base or not steal_prompt or is_near_safe_zone(e.pos) then 
 			table.remove(out, i) 
+		else
+			e.prompt = steal_prompt
 		end
 	end
 	return out
@@ -703,20 +749,12 @@ end
 local rp = RaycastParams.new()
 rp.FilterType = Enum.RaycastFilterType.Exclude
 
-local function prompt_pos(p)
-	local par = p.Parent
-	if par and par:IsA("BasePart") then return par.Position end
-	if par and par:IsA("Attachment") then return par.WorldPosition end
-	if par and par:IsA("Model") then return pos_of(par) end
-	return nil
-end
-
 local function find_prompt_near(pos, radius)
 	local best, bd
 	for p in pairs(prompts) do
 		if p:IsDescendantOf(workspace) then
 			if p.Enabled then
-				local pp = prompt_pos(p)
+				local pp = get_prompt_pos(p)
 				if pp then
 					local d = (pp - pos).Magnitude
 					if d <= radius and (not bd or d < bd) then best, bd = p, d end
@@ -859,7 +897,7 @@ local function grab(e, baseline)
 		if not p then
 			p = find_prompt_near(e.pos, GAME.prompt_radius * 2)
 		end
-		local at = (p and prompt_pos(p)) or e.pos
+		local at = (p and get_prompt_pos(p)) or e.pos
 		if not go(CFrame.new(at + Vector3.new(0, GAME.hover, 0))) then return false end
 		task.wait(0.1)
 		fire_prompt(p)
@@ -996,7 +1034,7 @@ local function regrab(baseline, income)
 		if best then
 			local p = find_prompt_near(best.pos, GAME.prompt_radius)
 			if p then
-				local pp = prompt_pos(p)
+				local pp = get_prompt_pos(p)
 				if pp and (pp - h.Position).Magnitude > 9 then go(CFrame.new(pp + Vector3.new(0, GAME.hover, 0))) end
 				fire_prompt(p)
 			end
@@ -1177,7 +1215,7 @@ local function dump_prompts()
 	local list = {}
 	for p in pairs(prompts) do
 		if p:IsDescendantOf(workspace) then
-			local pp = prompt_pos(p)
+			local pp = get_prompt_pos(p)
 			if pp then list[#list + 1] = { p = p, d = (pp - h.Position).Magnitude } end
 		end
 	end
