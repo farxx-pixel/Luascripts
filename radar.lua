@@ -1,4 +1,4 @@
--- Luau | radar.lua v6 (Fixed Register Limit) | Steal an Egg
+-- Luau | radar.lua v9 (Zone Filter) | Steal an Egg
 local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
 local TeleportService = game:GetService("TeleportService")
@@ -41,7 +41,7 @@ local GAME = {
 	hover = 3,             
 	step_wait = 0.12,      
 	drop_wait = 0.08,      
-	base_skip_radius = 40, 
+	base_skip_radius = 250, 
 	bat_timeout = 20,
 	grab_tries = 4,
 	spy_words = { "carry", "drop", "doff", "steal", "place" },
@@ -160,6 +160,14 @@ for line in EGG_RAW:gmatch("[^\n]+") do
 	end
 end
 table.sort(EGG_DB, function(a, b) return #a.key > #b.key end)
+
+-- FIXED: Strictly enforce main progression zones (Forest to Tundra)
+local VALID_BIOMES = {
+	["forest"] = true, ["lake"] = true, ["desert"] = true, ["jungle"] = true,
+	["snow"] = true, ["volcano"] = true, ["abyss ocean"] = true, ["prehistoric"] = true,
+	["stormlands"] = true, ["cosmic"] = true, ["cherry blossom"] = true, ["titan temple"] = true,
+	["angels & demons"] = true, ["enchanted forest"] = true, ["alien planet"] = true, ["tundra (limited)"] = true
+}
 
 local function match_egg(text)
 	local hay = norm(text)
@@ -344,6 +352,17 @@ task.spawn(function()
 	index_ready = true
 end)
 
+local function is_in_base(model)
+	local curr = model
+	while curr and curr ~= workspace do
+		if curr.Name == "Plots" or curr.Name == "PlacedEggRenders" then
+			return true
+		end
+		curr = curr.Parent
+	end
+	return false
+end
+
 local function scan_eggs()
 	local found, out = {}, {}
 	for inst in pairs(labels) do
@@ -377,7 +396,10 @@ local function scan_eggs()
 		e.egg = match_egg(e.text)
 		e.prompt = e.root:FindFirstChildWhichIsA("ProximityPrompt", true)
 		e.pos = pos_of(e.root)
-		if not e.pos then table.remove(out, i) end
+		
+		if not e.pos or is_in_base(e.root) then 
+			table.remove(out, i) 
+		end
 	end
 	return out
 end
@@ -1122,9 +1144,14 @@ local function find_match(eggs)
 	local cats = split_list(cfg.match_cats)
 	local biomes = split_list(cfg.match_biomes)
 	local best
+	local h = hrp()
 	for _, e in ipairs(eggs) do
 		local blocked = skip[e.root] and skip[e.root] > os.clock()
-		if e.holder ~= lp and not blocked and not near_base(e.pos) and e.income >= min_inc
+		local dist_to_player = h and (e.pos - h.Position).Magnitude or 9999
+		
+		local valid_biome = e.egg and e.egg.biome and VALID_BIOMES[e.egg.biome:lower()]
+		
+		if valid_biome and e.holder ~= lp and not blocked and dist_to_player > 50 and not near_base(e.pos) and e.income >= min_inc
 			and (max_inc == 0 or e.income <= max_inc) and text_matches(e.text, cats)
 			and tier_ok(e.egg and e.egg.rarity, cfg.match_tier)
 			and text_matches(e.egg and e.egg.biome:lower() or "", biomes)
@@ -1217,6 +1244,11 @@ end
 local function steal_row(r)
 	for _, e in ipairs(scan_here()) do
 		if math.abs(e.income - r.income) < 1 and (e.egg and e.egg.name or e.root.Name) == r.name then
+			local valid_biome = e.egg and e.egg.biome and VALID_BIOMES[e.egg.biome:lower()]
+			if not valid_biome then
+				set_status("Egg is outside main zones (Forest to Tundra)")
+				return
+			end
 			run_steal(e)
 			return
 		end
