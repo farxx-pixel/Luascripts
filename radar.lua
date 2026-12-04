@@ -1,4 +1,4 @@
--- Luau | radar.lua v14 | Clean & Strict
+-- Luau | radar.lua v15 | DIVINE-Style UI
 local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
 local TeleportService = game:GetService("TeleportService")
@@ -52,7 +52,7 @@ local cfg = {
 	min_show = "0", highlight = false, anti_afk = true, scanned = 0, 
 	steps = "3", move_mode = "tp", tween_speed = "150", drop_key = "", 
 	drop_action = false, self_url = "", bg_on = true, bg_loaded_url = "", 
-	base = nil, safe = nil,
+	base = nil, safe = nil, anti_guard = false,
 }
 
 local SUFFIX = { [""] = 1, k = 1e3, m = 1e6, b = 1e9, t = 1e12, qa = 1e15, qi = 1e18 }
@@ -195,7 +195,7 @@ end
 
 local function notify(text)
 	pcall(function()
-		StarterGui:SetCore("SendNotification", { Title = "Egg radar", Text = text, Duration = 5 })
+		StarterGui:SetCore("SendNotification", { Title = "Divine", Text = text, Duration = 5 })
 	end)
 end
 
@@ -417,7 +417,6 @@ local function scan_eggs()
 			steal_prompt = get_steal_prompt(e.root, e.pos)
 		end
 		
-		-- Strict filter: Drop if inside base, missing Steal prompt, or too close to safe zone
 		if not e.pos or in_base or not steal_prompt or is_near_safe_zone(e.pos) then 
 			table.remove(out, i) 
 		else
@@ -703,6 +702,20 @@ local function wait_teleport()
 	return r
 end
 
+local function join_job(job)
+	if job == game.JobId then
+		set_status("You are already in that server")
+		return
+	end
+	cfg.scan_on = false
+	mark_visited(job)
+	persist_all()
+	sync_toggles()
+	set_status("Joining " .. job:sub(1, 8))
+	hop_result = "pending"
+	if not pcall(TeleportService.TeleportToPlaceInstance, TeleportService, game.PlaceId, job, lp) then hop_result = "idle" end
+end
+
 local rp = RaycastParams.new()
 rp.FilterType = Enum.RaycastFilterType.Exclude
 
@@ -969,6 +982,8 @@ local function deliver(baseline, income)
 	if not ok then return false, "safe zone: " .. why end
 	if not go(base_cf) then return false, "move to base failed" end
 	if not holding(baseline) then return false, "egg lost on the way home" end
+	
+	do_drop(baseline)
 	return true
 end
 
@@ -1052,17 +1067,6 @@ local function ping(egg)
 	notify(msg)
 	set_status("MATCH: " .. msg)
 	log("MATCH %s", msg)
-	local req = request or http_request
-	if cfg.webhook ~= "" and req then
-		pcall(req, {
-			Url = cfg.webhook, Method = "POST", Headers = { ["Content-Type"] = "application/json" },
-			Body = HttpService:JSONEncode({
-				content = ("Egg %s/s | %s | PlaceId %d | JobId %s"):format(
-					fmt(egg.income), egg.holder and ("held by " .. egg.holder.Name) or "free", game.PlaceId, game.JobId),
-				allowed_mentions = { parse = {} },
-			}),
-		})
-	end
 end
 
 local function run_steal(egg)
@@ -1075,7 +1079,7 @@ local function run_steal(egg)
 		end
 		set_status(("Stealing %s/s egg"):format(fmt(egg.income)))
 		local baseline = tool_snapshot()
-		if not grab(egg, baseline) then return false, "grab failed (no prompt in reach)" end
+		if not grab(egg, baseline) then return false, "grab failed" end
 		return deliver(baseline, egg.income)
 	end)
 	busy = false
@@ -1158,7 +1162,7 @@ local function scan_loop()
 	running.scan = false
 end
 
-local ACCENT, DIM = Color3.fromRGB(235, 70, 130), Color3.fromRGB(26, 22, 44)
+local ACCENT, DIM = Color3.fromRGB(170, 90, 240), Color3.fromRGB(26, 22, 44)
 local WHITE = Color3.new(1, 1, 1)
 local cam = workspace.CurrentCamera
 local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
@@ -1179,39 +1183,21 @@ function tween(o, goal, t)
 	TweenService:Create(o, TweenInfo.new(t or 0.15, Enum.EasingStyle.Quad), goal):Play()
 end
 
-gui = mk("ScreenGui", { Name = "EggRadar", ResetOnSpawn = false, DisplayOrder = 999 }, nil)
+gui = mk("ScreenGui", { Name = "DivineUI", ResetOnSpawn = false, DisplayOrder = 999 }, nil)
 
 frame = mk("Frame", {
-	Size = UDim2.fromOffset(W, H), Position = UDim2.new(0, 16, 0.08, 0),
-	BackgroundColor3 = Color3.fromRGB(14, 10, 28), BorderSizePixel = 0, Active = true, ClipsDescendants = true,
+	Size = UDim2.fromOffset(420, 320), Position = UDim2.new(0, 16, 0.08, 0),
+	BackgroundColor3 = Color3.fromRGB(20, 16, 36), BorderSizePixel = 0, Active = true, ClipsDescendants = true,
 }, gui)
 corner(frame, 10)
 mk("UIStroke", { Color = ACCENT, Thickness = 2, Transparency = 0.2 }, frame)
 
-bg_layer = mk("Frame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ZIndex = 1 }, frame)
-sky = mk("Frame", { Size = UDim2.fromScale(1, 1), BackgroundColor3 = WHITE, BorderSizePixel = 0 }, bg_layer)
-sky_grad = mk("UIGradient", {
-	Color = ColorSequence.new({
-		ColorSequenceKeypoint.new(0, Color3.fromRGB(18, 12, 44)),
-		ColorSequenceKeypoint.new(0.55, Color3.fromRGB(70, 28, 96)),
-		ColorSequenceKeypoint.new(1, Color3.fromRGB(190, 60, 120)),
-	}),
-	Rotation = 90,
-}, sky)
-
 header = mk("Frame", { Size = UDim2.new(1, 0, 0, 28), BackgroundTransparency = 1, ZIndex = 2 }, frame)
 title = mk("TextLabel", {
 	Size = UDim2.new(1, -44, 1, 0), Position = UDim2.fromOffset(10, 0), BackgroundTransparency = 1, ZIndex = 3,
-	Text = "EGG RADAR", TextColor3 = WHITE, Font = Enum.Font.GothamBlack,
+	Text = "DIVINE", TextColor3 = WHITE, Font = Enum.Font.GothamBlack,
 	TextSize = 16, TextXAlignment = Enum.TextXAlignment.Left,
 }, header)
-title_grad = mk("UIGradient", {
-	Color = ColorSequence.new({
-		ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 130, 190)),
-		ColorSequenceKeypoint.new(0.5, WHITE),
-		ColorSequenceKeypoint.new(1, Color3.fromRGB(130, 220, 255)),
-	}),
-}, title)
 
 dragging, drag_from, frame_from = false, nil, nil
 header.InputBegan:Connect(function(input)
@@ -1251,9 +1237,9 @@ mk("UIListLayout", {
 	FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder,
 }, tabbar)
 
-TABS = { "Radar", "Steal", "Log", "Settings" }
+TABS = { "Home", "Steal", "Finder", "Log", "Settings" }
 pages, tab_buttons = {}, {}
-current_page = "Radar"
+current_page = "Home"
 
 function show_page(name)
 	current_page = name
@@ -1274,7 +1260,7 @@ for i, name in ipairs(TABS) do
 	pages[name] = sf
 	local tb = mk("TextButton", {
 		Size = UDim2.new(1 / #TABS, -4, 1, 0), LayoutOrder = i, Text = name, BackgroundColor3 = DIM,
-		TextColor3 = WHITE, Font = Enum.Font.GothamBold, TextSize = 12, ZIndex = 3, AutoButtonColor = false,
+		TextColor3 = WHITE, Font = Enum.Font.GothamBold, TextSize = 11, ZIndex = 3, AutoButtonColor = false,
 	}, tabbar)
 	corner(tb)
 	tab_buttons[name] = tb
@@ -1392,111 +1378,129 @@ function row_cycle(parent, text, key, options, on_change)
 	refresh()
 end
 
-detail = mk("Frame", {
-	Size = UDim2.fromOffset(300, 268), Position = UDim2.new(0.5, -150, 0.5, -134),
-	BackgroundColor3 = Color3.fromRGB(14, 10, 22), BorderSizePixel = 0, Visible = false, ZIndex = 10, Active = true,
-}, frame)
-corner(detail, 8)
-mk("UIStroke", { Color = ACCENT, Thickness = 2 }, detail)
-detail_title = mk("TextLabel", {
-	Size = UDim2.new(1, -16, 0, 26), Position = UDim2.fromOffset(8, 6), BackgroundTransparency = 1, ZIndex = 11,
-	Text = "", TextColor3 = WHITE, Font = Enum.Font.GothamBold, TextSize = 15, TextXAlignment = Enum.TextXAlignment.Left,
-}, detail)
-detail_info = mk("TextLabel", {
-	Size = UDim2.new(1, -16, 0, 106), Position = UDim2.fromOffset(8, 34), BackgroundTransparency = 1, ZIndex = 11,
-	Text = "", TextColor3 = Color3.fromRGB(220, 220, 230), Font = Enum.Font.Gotham, TextSize = 12,
-	TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
-}, detail)
-detail_row = nil
-function detail_button(text, x, w, y, fn)
-	local b = mk("TextButton", {
-		Size = UDim2.fromOffset(w, 30), Position = UDim2.fromOffset(x, y), Text = text, ZIndex = 11,
-		BackgroundColor3 = DIM, TextColor3 = WHITE, Font = Enum.Font.GothamBold, TextSize = 12,
-	}, detail)
-	corner(b)
-	b.MouseButton1Click:Connect(fn)
-	return b
-end
-detail_button("COPY JOB ID", 8, 284, 146, function()
-	if detail_row and typeof(setclipboard) == "function" then
-		pcall(setclipboard, detail_row.job)
-		notify("JobId copied")
+P = pages.Home
+local session_start = tick()
+local home_stats_label = row_note(P, "")
+local last_egg_label = row_note(P, "")
+row_button(P, "Rejoin", function() pcall(function() game:GetService("TeleportService"):Teleport(game.PlaceId, lp) end) end)
+row_button(P, "Server Hop", function() task.spawn(hop) end)
+
+task.spawn(function()
+	while alive do
+		if current_page == "Home" and not collapsed then
+			local time_elapsed = math.floor(tick() - session_start)
+			home_stats_label.Text = ("Stolen: %d | Failed: %d | Time: %ds"):format(stats.ok, stats.fail, time_elapsed)
+		end
+		task.wait(1)
 	end
 end)
-detail_steal = detail_button("STEAL THIS EGG", 8, 284, 182, function()
-	detail.Visible = false
-	if detail_row and detail_row.job == game.JobId then task.spawn(run_steal, detail_row) end
+
+P = pages.Steal
+row_toggle(P, "Auto Steal", "auto_steal")
+row_toggle(P, "Anti Guard", "anti_guard")
+row_toggle(P, "Steal from other players", "bat_holders")
+row_cycle(P, "Move to egg", "move_mode", { "tp", "tween" })
+row_cycle(P, "Delivery method", "steps", { "3", "5", "8" })
+row_toggle(P, "Drop eggs at safe zone", "pause_after_steal")
+row_input(P, "Min value /s", "match_min")
+row_button(P, "Set Base Here", function()
+	local h = hrp()
+	if h then base_cf = h.CFrame; cfg.base = { base_cf:GetComponents() }; save_cfg(); notify("Base set") end
 end)
-detail_steal.BackgroundColor3 = Color3.fromRGB(150, 40, 80)
-detail_join = detail_button("JOIN", 8, 140, 220, function()
-	detail.Visible = false
-	if detail_row then task.spawn(join_job, detail_row.job) end
+row_button(P, "Set Safe Zone Here", function()
+	local h = hrp()
+	if h then safe_cf = h.CFrame; cfg.safe = { safe_cf:GetComponents() }; save_cfg(); notify("Safe Zone set") end
 end)
-detail_join.BackgroundColor3 = Color3.fromRGB(150, 100, 20)
-detail_button("CLOSE", 152, 140, 220, function() detail.Visible = false end)
-
-function open_details(r)
-	detail_row = r
-	detail_title.Text = ("%s  %s/s"):format(tostring(r.name), fmt(r.income))
-	detail_info.Text = ("%s\n%s\nServer: %s/%s\nSeen %s ago\nJobId: %s"):format(
-		r.holder and ("Held by " .. tostring(r.holder)) or "Free on the ground",
-		r.rarity and ("%s  -  %s  (entry speed %s)"):format(r.rarity, tostring(r.biome), tostring(r.gate)) or "Egg not in the database",
-		tostring(r.players or "?"), tostring(r.maxPlayers or "?"), age_text(os.time() - r.ts), r.job)
-	local here = r.job == game.JobId
-	detail_join.Text = here and "THIS SERVER" or "JOIN"
-	detail_steal.Visible = here
-	detail.Visible = true
-end
-
-P = pages.Radar
-list_box = mk("Frame", {
-	Size = UDim2.new(1, -6, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = 100000,
-	BackgroundTransparency = 1, ZIndex = 3,
-}, P)
-mk("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, list_box)
-
-row_pool, row_data = {}, {}
-function get_row(i)
-	local b = row_pool[i]
-	if b then return b end
-	b = mk("TextButton", {
-		Size = UDim2.new(1, 0, 0, 58), LayoutOrder = i, ZIndex = 3, BackgroundTransparency = 0.2,
-		TextColor3 = WHITE, Font = Enum.Font.Gotham, TextSize = 12, TextWrapped = true,
-		TextXAlignment = Enum.TextXAlignment.Left, Visible = false,
-	}, list_box)
-	corner(b)
-	mk("Frame", { Name = "Bar", Size = UDim2.new(0, 4, 1, -10), Position = UDim2.fromOffset(4, 5), BorderSizePixel = 0, ZIndex = 4 }, b)
-	b.MouseButton1Click:Connect(function()
-		local r = row_data[i]
-		if r then open_details(r) end
+row_button(P, "Steal All (Forest to Tundra)", function()
+	if busy then return end
+	task.spawn(function()
+		set_status("Starting Steal All...")
+		local max_attempts = 20
+		local attempts = 0
+		while alive and char_ok() and attempts < max_attempts do
+			attempts = attempts + 1
+			local eggs = scan_here()
+			if #eggs == 0 then
+				set_status("No wild eggs left in server")
+				break
+			end
+			table.sort(eggs, function(a,b) return a.income > b.income end)
+			local target = eggs[1]
+			set_status("Stealing " .. (target.egg and target.egg.name or target.root.Name))
+			local success = run_steal(target)
+			if not success then
+				skip[target.root] = os.clock() + 30
+			end
+			task.wait(1)
+		end
+		set_status("Steal All finished")
 	end)
-	row_pool[i] = b
-	return b
-end
+end)
 
-function render_list()
-	local rows = build_rows()
-	local n = math.min(#rows, RADAR.max_rows)
-	for i = 1, n do
-		local r = rows[i]
-		local held = r.holder ~= nil
-		local here = r.job == game.JobId
-		row_data[i] = r
-		local b = get_row(i)
-		b.BackgroundColor3 = held and Color3.fromRGB(80, 26, 52) or Color3.fromRGB(24, 62, 66)
-		b.Bar.BackgroundColor3 = TIER_COLOR[r.rarity or ""] or Color3.fromRGB(110, 110, 130)
-		b.Text = ("   %s  -  %s/s%s\n   %s\n   %s  |  %s/%s  |  %s ago"):format(
-			tostring(r.name), fmt(r.income), here and "  (HERE)" or "",
-			r.rarity and (r.rarity .. "  -  " .. tostring(r.biome)) or "unknown egg",
-			held and ("HELD by " .. tostring(r.holder)) or "FREE",
-			tostring(r.players or "?"), tostring(r.maxPlayers or "?"), age_text(os.time() - r.ts))
-		b.Visible = true
+row_label(P, "Active Server Eggs")
+steal_list = mk("Frame", { Size = UDim2.new(1, -6, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = 10000, BackgroundTransparency = 1, ZIndex = 3 }, P)
+mk("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, steal_list)
+
+task.spawn(function()
+	while alive do
+		if current_page == "Steal" and not collapsed then
+			for _, c in ipairs(steal_list:GetChildren()) do
+				if c:IsA("TextButton") then c:Destroy() end
+			end
+			local eggs = scan_eggs()
+			table.sort(eggs, function(a,b) return a.income > b.income end)
+			for _, e in ipairs(eggs) do
+				local row = mk("TextButton", { Size = UDim2.new(1, 0, 0, 40), BackgroundColor3 = Color3.fromRGB(30, 25, 50), Text = "", ZIndex = 3 }, steal_list)
+				corner(row)
+				mk("TextLabel", { Size = UDim2.new(0.7, 0, 1, 0), Position = UDim2.fromOffset(10, 0), Text = ("%s - %s/s"):format(e.egg and e.egg.name or e.root.Name, fmt(e.income)), TextColor3 = WHITE, Font = Enum.Font.GothamBold, TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left, BackgroundTransparency = 1 }, row)
+				local steal_btn = mk("TextButton", { Size = UDim2.new(0.3, -10, 0, 24), Position = UDim2.new(0.7, 0, 0.5, -12), Text = "STEAL", BackgroundColor3 = Color3.fromRGB(60, 200, 140), TextColor3 = WHITE, Font = Enum.Font.GothamBold, TextSize = 12 }, row)
+				steal_btn.MouseButton1Click:Connect(function() task.spawn(run_steal, e) end)
+			end
+		end
+		task.wait(2)
 	end
-	for i = n + 1, #row_pool do
-		row_data[i] = nil
-		row_pool[i].Visible = false
+end)
+
+P = pages.Finder
+row_toggle(P, "Scan All Servers (Hop)", "scan_on", function(v)
+	if v and not running.scan then queue_resume(); task.spawn(scan_loop) end
+end)
+row_input(P, "Min Value /s", "min_show", refresh_ui)
+row_label(P, "Found Eggs")
+
+finder_list = mk("Frame", { Size = UDim2.new(1, -6, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = 10000, BackgroundTransparency = 1, ZIndex = 3 }, P)
+mk("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, finder_list)
+
+task.spawn(function()
+	while alive do
+		if current_page == "Finder" and not collapsed then
+			for _, c in ipairs(finder_list:GetChildren()) do
+				if c:IsA("TextButton") then c:Destroy() end
+			end
+			local rows = build_rows()
+			for _, e in ipairs(rows) do
+				local row = mk("TextButton", { Size = UDim2.new(1, 0, 0, 40), BackgroundColor3 = Color3.fromRGB(30, 25, 50), Text = "", ZIndex = 3 }, finder_list)
+				corner(row)
+				mk("TextLabel", { Size = UDim2.new(0.7, 0, 1, 0), Position = UDim2.fromOffset(10, 0), Text = ("%s - %s/s (%s)"):format(tostring(e.name), fmt(e.income), e.job:sub(1, 8)), TextColor3 = WHITE, Font = Enum.Font.GothamBold, TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left, BackgroundTransparency = 1 }, row)
+				local join_btn = mk("TextButton", { Size = UDim2.new(0.3, -10, 0, 24), Position = UDim2.new(0.7, 0, 0.5, -12), Text = "JOIN", BackgroundColor3 = ACCENT, TextColor3 = WHITE, Font = Enum.Font.GothamBold, TextSize = 12 }, row)
+				join_btn.MouseButton1Click:Connect(function() task.spawn(join_job, e.job) end)
+			end
+		end
+		task.wait(2)
 	end
-end
+end)
+
+P = pages.Log
+log_label = mk("TextLabel", {
+	Size = UDim2.new(1, -6, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = nxt(), BackgroundTransparency = 1,
+	Text = "", TextColor3 = Color3.fromRGB(210, 220, 240), Font = Enum.Font.Code, TextSize = 11, TextWrapped = true,
+	TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, ZIndex = 3,
+}, P)
+
+P = pages.Settings
+row_toggle(P, "Anti-AFK", "anti_afk")
+row_input(P, "Discord Webhook", "webhook")
+row_button(P, "Unload", function() unload(true) end)
 
 gui_dirty = true
 refresh_ui = function() gui_dirty = true end
@@ -1508,102 +1512,6 @@ function stop_all()
 	sync_toggles()
 	set_status("Stopped")
 end
-
-row_toggle(P, "Scan all servers (hop)", "scan_on", function(v)
-	if v and not running.scan then
-		queue_resume()
-		task.spawn(scan_loop)
-	end
-end)
-row_toggle(P, "Auto steal on match", "auto_steal")
-row_toggle(P, "Ping on match", "ping")
-row_toggle(P, "Highlight + tag eggs here", "highlight")
-row_input(P, "Show min $/s", "min_show", refresh_ui)
-row_label(P, "Radar list (tap an entry)")
-list_box.LayoutOrder = nxt()
-
-P = pages.Steal
-row_label(P, "Match filter (ping + steal)")
-row_toggle(P, "Auto steal on match", "auto_steal")
-row_input(P, "Match min $/s", "match_min")
-row_cycle(P, "Match min rarity", "match_tier", TIER_OPTIONS)
-row_toggle(P, "Bat eggs held by players", "bat_holders")
-row_toggle(P, "Pause scan after a steal", "pause_after_steal")
-
-row_label(P, "Route: egg > long steps > safe zone > base")
-route_note = row_note(P, "")
-function refresh_route_note()
-	route_note.Text = ("Base: %s  |  Safe zone: %s"):format(base_cf and "set" or "NOT SET", safe_cf and "set" or "NOT SET")
-end
-row_button(P, "Set base here", function()
-	local h = hrp()
-	if not h then return end
-	base_cf = h.CFrame
-	cfg.base = { base_cf:GetComponents() }
-	save_cfg()
-	refresh_route_note()
-	notify("Base saved")
-end)
-row_button(P, "Set safe zone here (stand just OUTSIDE it)", function()
-	local h = hrp()
-	if not h then return end
-	safe_cf = h.CFrame
-	cfg.safe = { safe_cf:GetComponents() }
-	save_cfg()
-	refresh_route_note()
-	notify("Safe zone point saved")
-end)
-refresh_route_note()
-row_button(P, "Steal best match here now", function()
-	if busy then return end
-	task.spawn(function()
-		wait_ready()
-		local hit = find_match(scan_here())
-		if not hit then set_status("No egg here matches the filter") return end
-		ping(hit)
-		run_steal(hit)
-	end)
-end)
-row_button(P, "Go to base", function()
-	if base_cf then move_to(base_cf) else notify("Set your base first") end
-end)
-
-row_label(P, "Drop Action")
-drop_note = row_note(P, "")
-function refresh_drop_note()
-	if type(cfg.drop_action) == "table" then
-		drop_note.Text = "Drop: learned call " .. tostring(cfg.drop_action.label or "?")
-	elseif cfg.drop_key ~= "" then
-		drop_note.Text = "Drop: key " .. cfg.drop_key
-	else
-		drop_note.Text = "Drop: Native RF fallback"
-	end
-end
-refresh_drop_note()
-row_input(P, "Drop key (optional, e.g. G)", "drop_key", refresh_drop_note)
-
-P = pages.Log
-log_label = mk("TextLabel", {
-	Size = UDim2.new(1, -6, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = nxt(), BackgroundTransparency = 1,
-	Text = "", TextColor3 = Color3.fromRGB(210, 220, 240), Font = Enum.Font.Code, TextSize = 11, TextWrapped = true,
-	TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, ZIndex = 3,
-}, P)
-row_button(P, "Copy log", function()
-	notify(copy_text(table.concat(LOG, "\n")) and "Log copied" or "No clipboard here")
-end)
-
-P = pages.Settings
-row_input(P, "Discord webhook", "webhook")
-row_toggle(P, "Anti-AFK", "anti_afk", function(v)
-	if v and typeof(getconnections) == "function" then
-		pcall(function()
-			for _, c in ipairs(getconnections(lp.Idled)) do pcall(function() c:Disable() end) end
-		end)
-	end
-end)
-row_input(P, "Resume URL (blank = default)", "self_url")
-row_button(P, "Hop once", function() task.spawn(hop) end)
-row_button(P, "STOP ALL (scan + steal)", stop_all)
 
 function unload(save_flags)
 	alive = false
@@ -1618,7 +1526,6 @@ function unload(save_flags)
 	if gui then gui:Destroy() end
 end
 genv.RADAR_CLEANUP = function() unload(false) end
-row_button(P, "Unload", function() unload(true) end)
 
 collapsed = false
 mini = mk("TextButton", {
@@ -1631,22 +1538,12 @@ mini.MouseButton1Click:Connect(function()
 	status_label.Visible = not collapsed
 	stats_label.Visible = not collapsed
 	tabbar.Visible = not collapsed
-	bg_layer.Visible = not collapsed
-	detail.Visible = false
 	if collapsed then
 		for _, p in pairs(pages) do p.Visible = false end
 	else
 		show_page(current_page)
 	end
-	frame.Size = collapsed and UDim2.fromOffset(W, 28) or UDim2.fromOffset(W, H)
-end)
-
-t_anim = 0
-connections[#connections + 1] = RunService.Heartbeat:Connect(function(dt)
-	if collapsed or not gui.Enabled then return end
-	t_anim += dt
-	sky_grad.Rotation = 90 + math.sin(t_anim * 0.25) * 25
-	title_grad.Offset = Vector2.new(math.sin(t_anim * 0.9) * 0.5, 0)
+	frame.Size = collapsed and UDim2.fromOffset(420, 28) or UDim2.fromOffset(420, 320)
 end)
 
 task.spawn(function()
@@ -1656,7 +1553,6 @@ task.spawn(function()
 			if gui_dirty or os.clock() - last > 5 then
 				gui_dirty = false
 				last = os.clock()
-				pcall(render_list)
 				stats_label.Text = stats_text()
 			end
 			if log_dirty and current_page == "Log" then
@@ -1666,64 +1562,6 @@ task.spawn(function()
 		end
 		task.wait(0.3)
 	end
-end)
-
-marks = {}
-task.spawn(function()
-	while alive do
-		if cfg.highlight and index_ready then
-			local eggs = scan_eggs()
-			table.sort(eggs, function(a, b) return a.income > b.income end)
-			local keep = {}
-			for i = 1, math.min(#eggs, 25) do
-				local e = eggs[i]
-				local part = base_part_of(e.root)
-				if part then
-					keep[e.root] = true
-					local col = TIER_COLOR[e.egg and e.egg.rarity or ""] or Color3.fromRGB(255, 200, 0)
-					local m = marks[e.root]
-					if not m then
-						local h = mk("Highlight", {
-							Adornee = e.root, FillColor = col, FillTransparency = 0.6, OutlineColor = WHITE,
-							DepthMode = Enum.HighlightDepthMode.AlwaysOnTop,
-						}, gui)
-						local b = mk("BillboardGui", {
-							Adornee = part, Size = UDim2.fromOffset(170, 34), StudsOffset = Vector3.new(0, 3, 0), AlwaysOnTop = true,
-						}, gui)
-						local l = mk("TextLabel", {
-							Size = UDim2.fromScale(1, 1), BackgroundColor3 = Color3.fromRGB(14, 10, 28), BackgroundTransparency = 0.3,
-							Font = Enum.Font.GothamBold, TextSize = 13, TextWrapped = true,
-						}, b)
-						corner(l, 6)
-						m = { h = h, b = b, l = l }
-						marks[e.root] = m
-					end
-					m.h.FillColor = col
-					m.l.TextColor3 = col
-					m.l.Text = ("%s\n%s/s%s"):format(e.egg and e.egg.name or e.root.Name, fmt(e.income), e.holder and (" - " .. e.holder.Name) or "")
-				end
-			end
-			for r, m in pairs(marks) do
-				if not keep[r] then
-					m.h:Destroy()
-					m.b:Destroy()
-					marks[r] = nil
-				end
-			end
-		elseif next(marks) then
-			for _, m in pairs(marks) do
-				m.h:Destroy()
-				m.b:Destroy()
-			end
-			marks = {}
-		end
-		task.wait(1.5)
-	end
-	for _, m in pairs(marks) do
-		m.h:Destroy()
-		m.b:Destroy()
-	end
-	marks = {}
 end)
 
 connections[#connections + 1] = UserInputService.InputBegan:Connect(function(input, gp)
@@ -1755,11 +1593,9 @@ do
 	end)
 	if not ok or not gui.Parent then gui.Parent = lp:WaitForChild("PlayerGui") end
 end
-show_page("Radar")
+show_page("Home")
 set_status("Ready")
 if cfg.scan_on then
 	queue_resume()
 	task.spawn(scan_loop)
 end
-log("Loaded. fs=%s queue=%s fireprompt=%s hook=%s", tostring(has_fs), tostring(typeof(queue_on_teleport) == "function"),
-	tostring(typeof(fireproximityprompt) == "function"), tostring(typeof(hookmetamethod) == "function"))
