@@ -1,4 +1,4 @@
--- Luau | radar.lua v16 | Divine Autonomous
+-- Luau | radar.lua v17 | Delta Fixed
 local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
 local TeleportService = game:GetService("TeleportService")
@@ -208,8 +208,6 @@ do
 			local cur = cfg[k]
 			if cur ~= nil and type(cur) == type(v) then
 				cfg[k] = v
-			elseif k == "drop_action" and type(v) == "table" then
-				cfg[k] = v
 			end
 		end
 	end
@@ -335,10 +333,20 @@ local function get_steal_prompt(root, pos)
 	return best_p
 end
 
--- AUTO SAFE ZONE DETECTOR
+-- CACHED AUTO SAFE ZONE DETECTOR (Optimized for Delta)
+local cached_safe_zone = nil
 local function get_safe_zone_pos()
+	if cached_safe_zone and cached_safe_zone.Parent then
+		return cached_safe_zone.Position
+	end
+	local sz = workspace:FindFirstChild("SAFE_ZONE", true) or workspace:FindFirstChild("SafeZone", true) or workspace:FindFirstChild("Safe Zone", true)
+	if sz and sz:IsA("BasePart") then
+		cached_safe_zone = sz
+		return sz.Position
+	end
 	for _, v in ipairs(workspace:GetDescendants()) do
 		if v:IsA("BasePart") and (v.Name:lower():find("safe") or v.Name:lower():find("zone")) then
+			cached_safe_zone = v
 			return v.Position
 		end
 	end
@@ -585,6 +593,54 @@ local function wait_teleport()
 	return r
 end
 
+local function join_job(job)
+	if job == game.JobId then
+		set_status("You are already in that server")
+		return
+	end
+	cfg.scan_on = false
+	mark_visited(job)
+	persist_all()
+	sync_toggles()
+	set_status("Joining " .. job:sub(1, 8))
+	hop_result = "pending"
+	if not pcall(TeleportService.TeleportToPlaceInstance, TeleportService, game.PlaceId, job, lp) then 
+		hop_result = "idle" 
+	end
+end
+
+local function scan_loop()
+	if running.scan then return end
+	running.scan = true
+	queue_resume()
+	if #pool < 12 and not pool_busy then task.spawn(refill_pool) end
+	
+	while alive and cfg.scan_on do
+		wait_ready()
+		if not (alive and cfg.scan_on) then break end
+		
+		local eggs = scan_here()
+		cfg.scanned = (tonumber(cfg.scanned) or 0) + 1
+		task.spawn(function() save_seen() save_cfg() end)
+		refresh_ui()
+		set_status(("%d eggs here"):format(#eggs))
+		
+		if hop() then
+			local r = wait_teleport()
+			if r == "flooded" then
+				set_status("Teleport flooded, cooling down")
+				task.wait(12)
+			elseif r == "failed" then
+				task.wait(2)
+			end
+		else
+			if hop_result == "pending" then hop_result = "idle" end
+			task.wait(2)
+		end
+	end
+	running.scan = false
+end
+
 local rp = RaycastParams.new()
 rp.FilterType = Enum.RaycastFilterType.Exclude
 
@@ -737,7 +793,6 @@ local function deliver(baseline, income)
 	local h = hrp()
 	if not h then return false end
 	
-	-- Auto-pilot to safe zone
 	if not go(CFrame.new(safe_pos + Vector3.new(0, GAME.hover, 0))) then
 		return false, "move to safe zone failed"
 	end
@@ -921,7 +976,7 @@ mk("UIListLayout", {
 	FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder,
 }, tabbar)
 
-TABS = { "Home", "Auto Steal", "Pet Finder", "Log", "Settings" }
+TABS = { "Home", "Auto Steal", "Finder", "Pet Finder", "Settings" }
 pages, tab_buttons = {}, {}
 current_page = "Home"
 
@@ -1066,12 +1121,38 @@ P = pages["Auto Steal"]
 row_toggle(P, "Auto Steal (Auto-Pilot)", "auto_steal", function(v)
 	if v then task.spawn(auto_steal_loop) end
 end)
-row_toggle(P, "Auto Server Hop", "scan_on", function(v)
-	if v and not running.scan then queue_resume(); task.spawn(scan_loop) end
-end)
 row_toggle(P, "Steal from players (Bat)", "bat_holders")
 row_cycle(P, "Move to egg", "move_mode", { "tp", "tween" })
 row_input(P, "Min value /s", "match_min")
+
+P = pages["Finder"]
+row_toggle(P, "Auto Server Hop", "scan_on", function(v)
+	if v and not running.scan then queue_resume(); task.spawn(scan_loop) end
+end)
+row_input(P, "Min Value /s", "min_show", refresh_ui)
+row_label(P, "Found Eggs")
+
+finder_list = mk("Frame", { Size = UDim2.new(1, -6, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = 10000, BackgroundTransparency = 1, ZIndex = 3 }, P)
+mk("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, finder_list)
+
+task.spawn(function()
+	while alive do
+		if current_page == "Finder" and not collapsed then
+			for _, c in ipairs(finder_list:GetChildren()) do
+				if c:IsA("TextButton") then c:Destroy() end
+			end
+			local rows = build_rows()
+			for _, e in ipairs(rows) do
+				local row = mk("TextButton", { Size = UDim2.new(1, 0, 0, 40), BackgroundColor3 = Color3.fromRGB(30, 25, 50), Text = "", ZIndex = 3 }, finder_list)
+				corner(row)
+				mk("TextLabel", { Size = UDim2.new(0.7, 0, 1, 0), Position = UDim2.fromOffset(10, 0), Text = ("%s - %s/s (%s)"):format(tostring(e.name), fmt(e.income), e.job:sub(1, 8)), TextColor3 = WHITE, Font = Enum.Font.GothamBold, TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left, BackgroundTransparency = 1 }, row)
+				local join_btn = mk("TextButton", { Size = UDim2.new(0.3, -10, 0, 24), Position = UDim2.new(0.7, 0, 0.5, -12), Text = "JOIN", BackgroundColor3 = ACCENT, TextColor3 = WHITE, Font = Enum.Font.GothamBold, TextSize = 12 }, row)
+				join_btn.MouseButton1Click:Connect(function() task.spawn(join_job, e.job) end)
+			end
+		end
+		task.wait(2)
+	end
+end)
 
 P = pages["Pet Finder"]
 row_toggle(P, "Auto Pet Steal", "pet_finder", function(v)
@@ -1079,13 +1160,6 @@ row_toggle(P, "Auto Pet Steal", "pet_finder", function(v)
 end)
 row_input(P, "Min pet value /s", "match_min")
 row_label(P, "Detects pets held by other players and uses your bat to steal them automatically.")
-
-P = pages.Log
-log_label = mk("TextLabel", {
-	Size = UDim2.new(1, -6, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = nxt(), BackgroundTransparency = 1,
-	Text = "", TextColor3 = Color3.fromRGB(210, 220, 240), Font = Enum.Font.Code, TextSize = 11, TextWrapped = true,
-	TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, ZIndex = 3,
-}, P)
 
 P = pages.Settings
 row_toggle(P, "Anti-AFK", "anti_afk")
