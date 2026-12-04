@@ -1,4 +1,4 @@
--- Luau | radar.lua v10 | Steal an Egg
+-- Luau | radar.lua v12 | Steal an Egg (Strict Base Filter + Native Drop)
 local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
 local TeleportService = game:GetService("TeleportService")
@@ -53,7 +53,7 @@ local cfg = {
 	match_tier = "any", match_biomes = "", show_tier = "any", min_show = "0", max_show = "0",
 	cats = "", highlight = false, anti_afk = true, scanned = 0, steps = "3", move_mode = "tp",
 	tween_speed = "150", drop_key = "", drop_action = false, self_url = "", bg_on = true,
-	bg_url = "", bg_loaded_url = "", base = nil, safe = nil, zone_strict = false,
+	bg_url = "", bg_loaded_url = "", base = nil, safe = nil, zone_strict = true,
 }
 
 local SUFFIX = { [""] = 1, k = 1e3, m = 1e6, b = 1e9, t = 1e12, qa = 1e15, qi = 1e18 }
@@ -351,10 +351,12 @@ task.spawn(function()
 	index_ready = true
 end)
 
+-- EXACT BASE DETECTION FROM DUMP
 local function is_in_base(model)
 	local curr = model
-	while curr and curr ~= workspace do
-		if curr.Name == "Plots" or curr.Name == "PlacedEggRenders" then
+	while curr and curr ~= workspace and curr ~= game do
+		local n = curr.Name
+		if n == "Plots" or n == "PlacedEggRenders" then
 			return true
 		end
 		curr = curr.Parent
@@ -395,9 +397,10 @@ local function scan_eggs()
 		e.egg = match_egg(e.text)
 		e.prompt = e.root:FindFirstChildWhichIsA("ProximityPrompt", true)
 		e.pos = pos_of(e.root)
-
-		if not e.pos or is_in_base(e.root) then
-			table.remove(out, i)
+		
+		-- Dump reveals player bases are entirely within "Plots" and "PlacedEggRenders"
+		if not e.pos or is_in_base(e.root) then 
+			table.remove(out, i) 
 		end
 	end
 	return out
@@ -957,10 +960,25 @@ end
 
 local function do_drop(baseline)
 	local function verified() return wait_until(function() return not holding(baseline) end, 1.0) end
+	
+	-- 1. Learned Action
 	if type(cfg.drop_action) == "table" and replay_action(cfg.drop_action) and verified() then return true end
+	
+	-- 2. Hardcoded Remote from dump
+	local rf = resolve_path({"ReplicatedStorage", "Packages", "Networking", "RF", "EggWorld", "AskFieldEggDrop"})
+	if rf and rf:IsA("RemoteFunction") then
+		local tool = held_tool or (new_tool(baseline))
+		pcall(function() rf:InvokeServer(tool) end)
+		if verified() then return true end
+	end
+
+	-- 3. Key press
 	if cfg.drop_key ~= "" and press_key(cfg.drop_key) and verified() then return true end
+	
+	-- 4. Unequip
 	local hum = humanoid()
 	if hum and pcall(hum.UnequipTools, hum) and verified() then return true end
+	
 	return false
 end
 
@@ -1199,10 +1217,15 @@ local function find_match(eggs)
 	for _, e in ipairs(eggs) do
 		local blocked = skip[e.root] and skip[e.root] > os.clock()
 		local dist = h and (e.pos - h.Position).Magnitude or 9999
-		local zone_ok = true
-		if cfg.zone_strict and e.egg and e.egg.biome then
+		
+		-- Strict biome enforcement: Must be in VALID_BIOMES
+		local zone_ok = false
+		if e.egg and e.egg.biome then
 			zone_ok = VALID_BIOMES[e.egg.biome:lower()] == true
+		elseif not e.egg then
+			zone_ok = not cfg.zone_strict
 		end
+
 		if zone_ok and e.holder ~= lp and not blocked and dist > 15
 			and e.income >= min_inc
 			and (max_inc == 0 or e.income <= max_inc)
@@ -1853,7 +1876,7 @@ function refresh_drop_note()
 	elseif cfg.drop_key ~= "" then
 		drop_note.Text = "Drop: key " .. cfg.drop_key
 	else
-		drop_note.Text = "Drop: UnequipTools fallback (works only if the egg is a Tool)"
+		drop_note.Text = "Drop: RemoteEvent/RF or UnequipTools fallback"
 	end
 end
 refresh_drop_note()
