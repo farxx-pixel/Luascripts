@@ -1,4 +1,4 @@
--- Luau | radar.lua v15 | DIVINE-Style UI
+-- Luau | radar.lua v16 | Divine Autonomous
 local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
 local TeleportService = game:GetService("TeleportService")
@@ -18,20 +18,11 @@ genv.RADAR_BOOT = nil
 local RADAR = {
 	place_id = 10563114921,
 	self_url = "https://raw.githubusercontent.com/farxx-pixel/Luascripts/main/radar.lua",
-	bg_url = "https://raw.githubusercontent.com/farxx-pixel/Luascripts/main/bg.png",
 	cfg_file = "radar_cfg.json",
 	seen_file = "radar_seen.json",
 	visited_file = "radar_visited.json",
 	boot_file = "radar_boot.json",
 	src_file = "radar_src.lua",
-	bg_file = "radar_bg.png",
-	settle_min = 0.6,
-	settle_max = 5,
-	hop_wait = 12,
-	ttl = 600,
-	max_rows = 60,
-	pool_target = 12,
-	pool_keep = 40,
 	log_max = 80,
 }
 
@@ -41,18 +32,16 @@ local GAME = {
 	hover = 3,
 	step_wait = 0.12,
 	drop_wait = 0.08,
-	base_skip_radius = 250,
 	bat_timeout = 20,
 	grab_tries = 4,
 }
 
 local cfg = {
-	scan_on = false, auto_steal = false, bat_holders = true, pause_after_steal = true,
+	scan_on = false, auto_steal = false, pet_finder = false, bat_holders = true,
 	ping = true, webhook = "", match_min = "5b", match_tier = "any", 
-	min_show = "0", highlight = false, anti_afk = true, scanned = 0, 
-	steps = "3", move_mode = "tp", tween_speed = "150", drop_key = "", 
-	drop_action = false, self_url = "", bg_on = true, bg_loaded_url = "", 
-	base = nil, safe = nil, anti_guard = false,
+	min_show = "0", anti_afk = true, scanned = 0, 
+	move_mode = "tp", tween_speed = "150", drop_key = "", 
+	self_url = "", bg_on = true, bg_loaded_url = "",
 }
 
 local SUFFIX = { [""] = 1, k = 1e3, m = 1e6, b = 1e9, t = 1e12, qa = 1e15, qi = 1e18 }
@@ -88,12 +77,6 @@ local function fmt(n)
 		if n >= p[1] then return ("%.2f%s"):format(n / p[1], p[2]) end
 	end
 	return tostring(n)
-end
-
-local function age_text(s)
-	s = math.max(0, math.floor(s))
-	if s < 60 then return s .. "s" end
-	return math.floor(s / 60) .. "m" .. (s % 60) .. "s"
 end
 
 local EGG_RAW = [[
@@ -158,11 +141,11 @@ end
 local alive = true
 local busy = false
 local steal_abort = false
+local pet_busy = false
 local connections = {}
 local running = { scan = false }
 local skip = {}
 local stats = { ok = 0, fail = 0, matches = 0 }
-local base_cf, safe_cf
 local set_status = function(_) end
 local refresh_ui = function() end
 local sync_toggles = function() end
@@ -218,12 +201,6 @@ end
 
 local function save_cfg() write_json(RADAR.cfg_file, cfg) end
 
-local function cf_from(t)
-	if type(t) ~= "table" or #t ~= 12 then return nil end
-	for i = 1, 12 do if type(t[i]) ~= "number" then return nil end end
-	return CFrame.new(table.unpack(t))
-end
-
 do
 	local src = (boot and type(boot.cfg) == "table") and boot.cfg or read_json(RADAR.cfg_file)
 	if type(src) == "table" then
@@ -231,12 +208,11 @@ do
 			local cur = cfg[k]
 			if cur ~= nil and type(cur) == type(v) then
 				cfg[k] = v
-			elseif (k == "base" or k == "safe" or k == "drop_action") and type(v) == "table" then
+			elseif k == "drop_action" and type(v) == "table" then
 				cfg[k] = v
 			end
 		end
 	end
-	base_cf, safe_cf = cf_from(cfg.base), cf_from(cfg.safe)
 end
 
 local function hrp()
@@ -297,12 +273,6 @@ local function pos_of(root)
 	return h and h:IsA("BasePart") and h.Position or nil
 end
 
-local function base_part_of(root)
-	if root:IsA("BasePart") then return root end
-	if root:IsA("Model") and root.PrimaryPart then return root.PrimaryPart end
-	return root:FindFirstChildWhichIsA("BasePart", true)
-end
-
 local labels = setmetatable({}, { __mode = "k" })
 local prompts = setmetatable({}, { __mode = "k" })
 local index_ready = false
@@ -330,21 +300,8 @@ local function is_in_base(model)
 	local curr = model
 	while curr and curr ~= workspace and curr ~= game do
 		local n = curr.Name
-		if n == "Plots" or n == "PlacedEggRenders" then
-			return true
-		end
+		if n == "Plots" or n == "PlacedEggRenders" then return true end
 		curr = curr.Parent
-	end
-	return false
-end
-
-local function is_near_safe_zone(pos)
-	local safe_part = workspace:FindFirstChild("SAFE_ZONE", true) or workspace:FindFirstChild("SafeZone", true)
-	if safe_part then
-		local sp = pos_of(safe_part)
-		if sp and (pos - sp).Magnitude < 100 then
-			return true
-		end
 	end
 	return false
 end
@@ -376,6 +333,16 @@ local function get_steal_prompt(root, pos)
 		end
 	end
 	return best_p
+end
+
+-- AUTO SAFE ZONE DETECTOR
+local function get_safe_zone_pos()
+	for _, v in ipairs(workspace:GetDescendants()) do
+		if v:IsA("BasePart") and (v.Name:lower():find("safe") or v.Name:lower():find("zone")) then
+			return v.Position
+		end
+	end
+	return nil
 end
 
 local function scan_eggs()
@@ -417,7 +384,7 @@ local function scan_eggs()
 			steal_prompt = get_steal_prompt(e.root, e.pos)
 		end
 		
-		if not e.pos or in_base or not steal_prompt or is_near_safe_zone(e.pos) then 
+		if not e.pos or in_base or not steal_prompt then 
 			table.remove(out, i) 
 		else
 			e.prompt = steal_prompt
@@ -428,10 +395,10 @@ end
 
 local function wait_ready()
 	wait_loaded()
+	task.wait(0.6)
 	local t0 = os.clock()
-	task.wait(RADAR.settle_min)
 	local first
-	while alive and os.clock() - t0 < RADAR.settle_max do
+	while alive and os.clock() - t0 < 5 do
 		if index_ready then
 			if not first then
 				for lbl in pairs(labels) do
@@ -447,18 +414,6 @@ end
 
 local seen = {}
 
-do
-	local d = (boot and type(boot.seen) == "table") and boot.seen or read_json(RADAR.seen_file)
-	if type(d) == "table" then
-		for i, e in ipairs(d) do
-			if type(e) == "table" and type(e.job) == "string" and type(e.income) == "number"
-				and os.time() - (e.ts or 0) < RADAR.ttl then
-				seen[e.job .. "|" .. i] = e
-			end
-		end
-	end
-end
-
 local function save_seen()
 	local arr = {}
 	for _, e in pairs(seen) do arr[#arr + 1] = e end
@@ -469,7 +424,7 @@ local function scan_here()
 	wait_loaded()
 	local eggs = scan_eggs()
 	for k, e in pairs(seen) do
-		if e.job == game.JobId or os.time() - e.ts > RADAR.ttl then seen[k] = nil end
+		if e.job == game.JobId then seen[k] = nil end
 	end
 	local now = os.time()
 	local players, maxp = #Players:GetPlayers(), Players.MaxPlayers
@@ -486,16 +441,13 @@ end
 
 local function build_rows()
 	local min_inc = parse_amount(cfg.min_show) or 0
-	local rows, now = {}, os.time()
+	local rows = {}
 	for _, e in pairs(seen) do
-		if now - e.ts <= RADAR.ttl and e.income >= min_inc then
+		if e.income >= min_inc then
 			rows[#rows + 1] = e
 		end
 	end
-	table.sort(rows, function(a, b)
-		if a.income ~= b.income then return a.income > b.income end
-		return a.ts > b.ts
-	end)
+	table.sort(rows, function(a, b) return a.income > b.income end)
 	return rows
 end
 
@@ -514,11 +466,6 @@ end
 
 local visited = (boot and type(boot.visited) == "table" and boot.visited) or read_json(RADAR.visited_file) or {}
 local pool = {}
-if boot and type(boot.pool) == "table" then
-	for _, id in ipairs(boot.pool) do
-		if type(id) == "string" then pool[#pool + 1] = id end
-	end
-end
 local pool_busy = false
 local hop_result = "idle"
 
@@ -540,26 +487,22 @@ local function http_get(url)
 end
 
 local function fetch_servers(order)
-	local url = ("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=%s&excludeFullGames=true&limit=100")
-		:format(game.PlaceId, order)
+	local url = ("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=%s&excludeFullGames=true&limit=100"):format(game.PlaceId, order)
 	local body = http_get(url)
-	if not body then return nil, "no body" end
+	if not body then return nil end
 	local ok, data = pcall(HttpService.JSONDecode, HttpService, body)
 	if ok and type(data) == "table" and type(data.data) == "table" then return data.data end
-	return nil, "decode failed"
 end
 
 local function refill_pool()
 	if pool_busy then return 0 end
 	pool_busy = true
-	local results, pending, errors = {}, 2, {}
+	local results, pending = {}, 2
 	for _, order in ipairs({ "Asc", "Desc" }) do
 		task.spawn(function()
-			local ok, list, err = pcall(fetch_servers, order)
+			local ok, list = pcall(fetch_servers, order)
 			if ok and list then
 				for _, s in ipairs(list) do results[#results + 1] = s end
-			else
-				errors[#errors + 1] = tostring(list or err or "nil")
 			end
 			pending -= 1
 		end)
@@ -569,8 +512,7 @@ local function refill_pool()
 	local have, fresh = {}, {}
 	for _, id in ipairs(pool) do have[id] = true end
 	for _, s in ipairs(results) do
-		if type(s) == "table" and type(s.id) == "string" and s.id ~= game.JobId and not visited[s.id] and not have[s.id]
-			and type(s.playing) == "number" and type(s.maxPlayers) == "number" and s.playing < s.maxPlayers then
+		if type(s) == "table" and type(s.id) == "string" and s.id ~= game.JobId and not visited[s.id] and not have[s.id] then
 			fresh[#fresh + 1] = s.id
 			have[s.id] = true
 		end
@@ -580,8 +522,6 @@ local function refill_pool()
 		fresh[i], fresh[j] = fresh[j], fresh[i]
 	end
 	for _, id in ipairs(fresh) do pool[#pool + 1] = id end
-	if #errors > 0 then log("refill_pool errors: %s", table.concat(errors, ", ")) end
-	log("refill_pool: +%d servers (pool=%d)", #fresh, #pool)
 	pool_busy = false
 	return #fresh
 end
@@ -594,60 +534,19 @@ local function take_from_pool()
 end
 
 local function boot_blob()
-	local seen_arr = {}
-	for _, e in pairs(seen) do
-		if #seen_arr < 120 then seen_arr[#seen_arr + 1] = e end
-	end
 	local p = {}
-	for i = 1, math.min(#pool, RADAR.pool_keep) do p[i] = pool[i] end
-	return HttpService:JSONEncode({ cfg = cfg, pool = p, visited = visited, seen = seen_arr })
+	for i = 1, math.min(#pool, 40) do p[i] = pool[i] end
+	return HttpService:JSONEncode({ cfg = cfg, pool = p, visited = visited })
 end
 
-local function boot_blob_compact()
-	local p = {}
-	for i = 1, math.min(#pool, 20) do p[i] = pool[i] end
-	local v, n = {}, 0
-	for k, t in pairs(visited) do
-		if n >= 100 then break end
-		v[k] = t
-		n = n + 1
-	end
-	return HttpService:JSONEncode({ cfg = cfg, pool = p, visited = v })
-end
-
-local function resume_url()
-	return cfg.self_url ~= "" and cfg.self_url or RADAR.self_url
-end
-
-local queued = false
 local function queue_resume()
-	if typeof(queue_on_teleport) ~= "function" then
-		if not queued then
-			log("queue_on_teleport unavailable - hop will not re-execute")
-			queued = true
-		end
-		return
-	end
+	if typeof(queue_on_teleport) ~= "function" then return end
 	if has_fs then
-		if not pcall(writefile, RADAR.boot_file, boot_blob()) then
-			log("writefile failed for boot blob")
-			return
-		end
-		if queued then return end
-		local ok = pcall(queue_on_teleport, ([[local g=(getgenv and getgenv()) or _G
+		pcall(writefile, RADAR.boot_file, boot_blob())
+		pcall(queue_on_teleport, ([[local g=(getgenv and getgenv()) or _G
 local ok,d=pcall(function() return game:GetService("HttpService"):JSONDecode(readfile("%s")) end)
 if ok then g.RADAR_BOOT=d end
-local s
-if isfile and isfile("%s") then s=readfile("%s") end
-loadstring(s or game:HttpGet("%s"))()]]):format(RADAR.boot_file, RADAR.src_file, RADAR.src_file, resume_url()))
-		if ok then queued = true else log("queue_on_teleport (fs) failed") end
-	else
-		if queued then return end
-		local blob = boot_blob_compact():gsub("%]==%]", "] ==]")
-		local ok = pcall(queue_on_teleport, ([[local g=(getgenv and getgenv()) or _G
-g.RADAR_BOOT=game:GetService("HttpService"):JSONDecode([==[%s]==])
-loadstring(game:HttpGet("%s"))()]]):format(blob, resume_url()))
-		if ok then queued = true else log("queue_on_teleport (inline) failed") end
+loadstring(game:HttpGet("%s"))()]]):format(RADAR.boot_file, cfg.self_url ~= "" and cfg.self_url or RADAR.self_url))
 	end
 end
 
@@ -658,14 +557,6 @@ local function persist_all()
 	queue_resume()
 end
 
-connections[#connections + 1] = TeleportService.TeleportInitFailed:Connect(function(player, result)
-	if player ~= lp then return end
-	if hop_result == "pending" then
-		hop_result = (result == Enum.TeleportResult.Flooded) and "flooded" or "failed"
-	end
-	log("Teleport failed: %s", tostring(result))
-end)
-
 local function hop()
 	if hop_result == "pending" then return false end
 	local id = take_from_pool()
@@ -674,46 +565,24 @@ local function hop()
 		refill_pool()
 		id = take_from_pool()
 	end
-	if not id then
-		set_status("No servers returned, retrying")
-		log("hop: no servers after refill")
-		return false
-	end
-	if #pool < RADAR.pool_target and not pool_busy then task.spawn(refill_pool) end
+	if not id then return false end
+	if #pool < 12 and not pool_busy then task.spawn(refill_pool) end
 	mark_visited(game.JobId)
 	mark_visited(id)
 	persist_all()
 	set_status("Hopping to " .. id:sub(1, 8))
 	hop_result = "pending"
-	local ok, err = pcall(TeleportService.TeleportToPlaceInstance, TeleportService, game.PlaceId, id, lp)
-	if not ok then
-		hop_result = "idle"
-		log("Teleport call error: %s", tostring(err))
-		return false
-	end
+	local ok = pcall(TeleportService.TeleportToPlaceInstance, TeleportService, game.PlaceId, id, lp)
+	if not ok then hop_result = "idle" return false end
 	return true
 end
 
 local function wait_teleport()
 	local t0 = os.clock()
-	while alive and hop_result == "pending" and os.clock() - t0 < RADAR.hop_wait do task.wait(0.1) end
+	while alive and hop_result == "pending" and os.clock() - t0 < 12 do task.wait(0.1) end
 	local r = hop_result == "pending" and "timeout" or hop_result
 	hop_result = "idle"
 	return r
-end
-
-local function join_job(job)
-	if job == game.JobId then
-		set_status("You are already in that server")
-		return
-	end
-	cfg.scan_on = false
-	mark_visited(job)
-	persist_all()
-	sync_toggles()
-	set_status("Joining " .. job:sub(1, 8))
-	hop_result = "pending"
-	if not pcall(TeleportService.TeleportToPlaceInstance, TeleportService, game.PlaceId, job, lp) then hop_result = "idle" end
 end
 
 local rp = RaycastParams.new()
@@ -735,31 +604,14 @@ end
 
 local function fire_prompt(p)
 	if not (p and p.Parent) then return false end
-	local hold, los = p.HoldDuration, p.RequiresLineOfSight
-	pcall(function()
-		p.HoldDuration = 0
-		p.RequiresLineOfSight = false
-	end)
+	local hold = p.HoldDuration
+	pcall(function() p.HoldDuration = 0 end)
 	local ok = false
 	if typeof(fireproximityprompt) == "function" then ok = pcall(fireproximityprompt, p) end
 	if not ok then
-		ok = pcall(function()
-			p:InputHoldBegin()
-			task.wait(0.1)
-			p:InputHoldEnd()
-		end)
+		ok = pcall(function() p:InputHoldBegin() task.wait(0.1) p:InputHoldEnd() end)
 	end
-	if not ok then
-		ok = pcall(function()
-			p:InputHoldBegin()
-			task.wait(0.6)
-			p:InputHoldEnd()
-		end)
-	end
-	pcall(function()
-		p.HoldDuration = hold
-		p.RequiresLineOfSight = los
-	end)
+	pcall(function() p.HoldDuration = hold end)
 	return ok
 end
 
@@ -793,18 +645,6 @@ local function new_tool(baseline)
 	end
 end
 
-local function held_label()
-	local c = lp.Character
-	if not c then return false end
-	for _, d in ipairs(c:GetDescendants()) do
-		if d:IsA("TextLabel") and parse_income(d.Text) then
-			local bp = d:FindFirstAncestorWhichIsA("BasePart")
-			if not (bp and BODY[bp.Name]) then return true end
-		end
-	end
-	return false
-end
-
 local function holding(baseline)
 	if new_tool(baseline) then return true end
 	local bp = lp:FindFirstChildOfClass("Backpack")
@@ -813,7 +653,7 @@ local function holding(baseline)
 			if t:IsA("Tool") and not baseline[t] and not is_bat(t) then return true end
 		end
 	end
-	return held_label()
+	return false
 end
 
 local function ground_cf(p)
@@ -854,11 +694,7 @@ end
 local function grab(e, baseline)
 	for _ = 1, GAME.grab_tries do
 		if steal_abort or not alive or not char_ok() then return false end
-		local p = (e.prompt and e.prompt.Parent and e.prompt.Enabled) and e.prompt
-			or find_prompt_near(e.pos, GAME.prompt_radius)
-		if not p then
-			p = find_prompt_near(e.pos, GAME.prompt_radius * 2)
-		end
+		local p = (e.prompt and e.prompt.Parent and e.prompt.Enabled) and e.prompt or find_prompt_near(e.pos, GAME.prompt_radius)
 		local at = (p and get_prompt_pos(p)) or e.pos
 		if not go(CFrame.new(at + Vector3.new(0, GAME.hover, 0))) then return false end
 		task.wait(0.1)
@@ -867,20 +703,9 @@ local function grab(e, baseline)
 			held_tool = new_tool(baseline)
 			return true
 		end
-		e.pos = pos_of(e.root) or e.pos
-		e.prompt = e.root and e.root:FindFirstChildWhichIsA("ProximityPrompt", true)
 	end
 	skip[e.root] = os.clock() + 30
 	return false
-end
-
-local function path_of(inst)
-	local t, n = {}, inst
-	while n and n ~= game do
-		table.insert(t, 1, n.Name)
-		n = n.Parent
-	end
-	return n == game and t or nil
 end
 
 local function resolve_path(t)
@@ -889,184 +714,38 @@ local function resolve_path(t)
 	return n
 end
 
-local function press_key(name)
-	local ok, code = pcall(function() return Enum.KeyCode[name] end)
-	if not ok or not code then return false end
-	return (pcall(function()
-		local vim = game:GetService("VirtualInputManager")
-		vim:SendKeyEvent(true, code, false, game)
-		task.wait(0.03)
-		vim:SendKeyEvent(false, code, false, game)
-	end))
-end
-
 local function do_drop(baseline)
 	local function verified() return wait_until(function() return not holding(baseline) end, 1.0) end
-	
-	-- 1. Hardcoded Remote from dump
 	local rf = resolve_path({"ReplicatedStorage", "Packages", "Networking", "RF", "EggWorld", "AskFieldEggDrop"})
 	if rf and rf:IsA("RemoteFunction") then
 		local tool = held_tool or (new_tool(baseline))
 		pcall(function() rf:InvokeServer(tool) end)
 		if verified() then return true end
 	end
-
-	-- 2. Learned Action (if we somehow still need it)
-	if type(cfg.drop_action) == "table" and replay_action(cfg.drop_action) and verified() then return true end
-
-	-- 3. Key press
-	if cfg.drop_key ~= "" and press_key(cfg.drop_key) and verified() then return true end
-	
-	-- 4. Unequip
 	local hum = humanoid()
 	if hum and pcall(hum.UnequipTools, hum) and verified() then return true end
-	
 	return false
-end
-
-local function regrab(baseline, income)
-	for _ = 1, 3 do
-		local h = hrp()
-		if not h then return false end
-		local best, bd
-		for _, e in ipairs(scan_eggs()) do
-			local d = (e.pos - h.Position).Magnitude
-			if not e.holder and d < 30 and (not income or math.abs(e.income - income) <= income * 0.05) and (not bd or d < bd) then
-				best, bd = e, d
-			end
-		end
-		if best then
-			local p = find_prompt_near(best.pos, GAME.prompt_radius)
-			if p then
-				local pp = get_prompt_pos(p)
-				if pp and (pp - h.Position).Magnitude > 9 then go(CFrame.new(pp + Vector3.new(0, GAME.hover, 0))) end
-				fire_prompt(p)
-			end
-		elseif held_tool and held_tool.Parent == lp:FindFirstChildOfClass("Backpack") then
-			local hum = humanoid()
-			if hum then pcall(hum.EquipTool, hum, held_tool) end
-		end
-		if wait_until(function() return holding(baseline) end, 0.6) then return true end
-	end
-	return false
-end
-
-local function drop_and_regrab(baseline, income)
-	if not do_drop(baseline) then return false, "drop not confirmed" end
-	task.wait(GAME.drop_wait)
-	if not regrab(baseline, income) then return false, "dropped egg not re-grabbed" end
-	return true
 end
 
 local function deliver(baseline, income)
-	if not (safe_cf and base_cf) then
-		if not holding(baseline) then return false, "egg lost before route check" end
-		notify("No route set - holding the egg.")
-		return true, "held without route"
+	local safe_pos = get_safe_zone_pos()
+	if not safe_pos then
+		notify("Could not find SAFE_ZONE - holding the egg.")
+		return true
 	end
-	local h = hrp()
-	if not h then return false, "no character" end
-	local from, to = h.Position, safe_cf.Position
-	local n = math.clamp(math.floor(num(cfg.steps, 3)), 1, 8)
-	for i = 1, n do
-		if steal_abort or not char_ok() then return false, "aborted or died" end
-		if not go(ground_cf(from:Lerp(to, i / (n + 1)))) then return false, "move failed at step " .. i end
-		task.wait(GAME.step_wait)
-		local ok, why = drop_and_regrab(baseline, income)
-		if not ok then return false, ("step %d: %s"):format(i, why) end
-	end
-	if steal_abort or not char_ok() then return false, "aborted or died" end
-	if not go(safe_cf) then return false, "move to safe zone failed" end
-	task.wait(GAME.step_wait)
-	local ok, why = drop_and_regrab(baseline, income)
-	if not ok then return false, "safe zone: " .. why end
-	if not go(base_cf) then return false, "move to base failed" end
-	if not holding(baseline) then return false, "egg lost on the way home" end
 	
-	do_drop(baseline)
-	return true
-end
-
-local function equip_bat()
-	local function scan(container)
-		if container then
-			for _, t in ipairs(container:GetChildren()) do
-				if t:IsA("Tool") and is_bat(t) then return t end
-			end
-		end
-	end
-	local t = scan(lp.Character) or scan(lp:FindFirstChildOfClass("Backpack"))
-	if not t then return nil end
-	local hum = humanoid()
-	if hum and t.Parent ~= lp.Character then hum:EquipTool(t) end
-	return t
-end
-
-local function steal_from_holder(egg)
-	local target = egg.holder
-	local baseline = tool_snapshot()
-	local t0 = os.clock()
-	while alive and not steal_abort and os.clock() - t0 < GAME.bat_timeout do
-		if not char_ok() then return false, "you died" end
-		local tc = target.Character
-		local th = tc and tc:FindFirstChild("HumanoidRootPart")
-		if not th then return false, "holder left" end
-		local bat = equip_bat()
-		if not bat then
-			notify("No bat found in your inventory")
-			return false, "no bat"
-		end
-		local free
-		for _, e in ipairs(scan_eggs()) do
-			if not e.holder and (e.pos - th.Position).Magnitude < 60 and e.income >= egg.income * 0.5 then
-				free = e
-				break
-			end
-		end
-		if free then
-			if grab(free, baseline) then return deliver(baseline, free.income) end
-		else
-			move_to(th.CFrame * CFrame.new(0, 0, 3))
-			pcall(function() bat:Activate() end)
-		end
-		task.wait(0.15)
-	end
-	return false, "timeout"
-end
-
-local function find_match(eggs)
-	local min_inc = parse_amount(cfg.match_min) or 0
 	local h = hrp()
-	local best, best_score
-	for _, e in ipairs(eggs) do
-		local blocked = skip[e.root] and skip[e.root] > os.clock()
-		local dist = h and (e.pos - h.Position).Magnitude or 9999
-
-		if e.holder ~= lp and not blocked and dist > 15
-			and e.income >= min_inc
-			and tier_ok(e.egg and e.egg.rarity, cfg.match_tier)
-			and (not e.holder or cfg.bat_holders) then
-			local score = e.income
-			if e.holder then score = score * 0.6 end
-			score = score / (1 + dist / 200)
-			if not best_score or score > best_score then
-				best, best_score = e, score
-			end
-		end
+	if not h then return false end
+	
+	-- Auto-pilot to safe zone
+	if not go(CFrame.new(safe_pos + Vector3.new(0, GAME.hover, 0))) then
+		return false, "move to safe zone failed"
 	end
-	return best
-end
-
-local function ping(egg)
-	stats.matches += 1
-	if not cfg.ping then return end
-	local label = egg.egg and ("%s (%s, %s)"):format(egg.egg.name, egg.egg.rarity, egg.egg.biome) or "egg"
-	local msg = ("%s %s/s %s | players %d/%d"):format(
-		label, fmt(egg.income), egg.holder and ("held by " .. egg.holder.Name) or "on the ground",
-		#Players:GetPlayers(), Players.MaxPlayers)
-	notify(msg)
-	set_status("MATCH: " .. msg)
-	log("MATCH %s", msg)
+	
+	task.wait(GAME.step_wait)
+	if not do_drop(baseline) then return false, "drop not confirmed" end
+	
+	return true
 end
 
 local function run_steal(egg)
@@ -1075,7 +754,21 @@ local function run_steal(egg)
 	local ok, res, why = pcall(function()
 		if egg.holder and egg.holder ~= lp then
 			set_status("Batting " .. egg.holder.Name)
-			return steal_from_holder(egg)
+			local target = egg.holder
+			local baseline = tool_snapshot()
+			local t0 = os.clock()
+			while alive and not steal_abort and os.clock() - t0 < GAME.bat_timeout do
+				local tc = target.Character
+				local th = tc and tc:FindFirstChild("HumanoidRootPart")
+				if not th then return false, "holder left" end
+				local bat = lp.Character:FindFirstChildOfClass("Tool") or lp:FindFirstChildOfClass("Backpack"):FindFirstChildWhichIsA("Tool")
+				if bat and is_bat(bat) then
+					if bat.Parent ~= lp.Character then humanoid():EquipTool(bat) end
+					move_to(th.CFrame * CFrame.new(0, 0, 3))
+					pcall(function() bat:Activate() end)
+				end
+				task.wait(0.15)
+			end
 		end
 		set_status(("Stealing %s/s egg"):format(fmt(egg.income)))
 		local baseline = tool_snapshot()
@@ -1099,74 +792,65 @@ local function run_steal(egg)
 	return res and true or false
 end
 
-local function handle_matches(eggs)
-	for _ = 1, 5 do
-		local hit = find_match(eggs)
-		if not hit then return true end
-		ping(hit)
-		if not cfg.auto_steal then
-			cfg.scan_on = false
-			save_cfg()
-			sync_toggles()
-			set_status("Match found. Scanning paused, you are in the server.")
-			return false
+local function find_match(eggs)
+	local min_inc = parse_amount(cfg.match_min) or 0
+	local h = hrp()
+	local best, best_score
+	for _, e in ipairs(eggs) do
+		local blocked = skip[e.root] and skip[e.root] > os.clock()
+		local dist = h and (e.pos - h.Position).Magnitude or 9999
+		if e.holder ~= lp and not blocked and e.income >= min_inc and tier_ok(e.egg and e.egg.rarity, cfg.match_tier) then
+			local score = e.income
+			if e.holder then score = score * 0.6 end
+			score = score / (1 + dist / 200)
+			if not best_score or score > best_score then best, best_score = e, score end
 		end
-		local stole = run_steal(hit)
-		skip[hit.root] = os.clock() + 30
-		if stole and cfg.pause_after_steal then
-			cfg.scan_on = false
-			save_cfg()
-			sync_toggles()
-			set_status("Stole an egg. Scanning paused so it stays with you.")
-			return false
-		end
-		eggs = scan_here()
 	end
-	return true
+	return best
 end
 
-local function scan_loop()
-	running.scan = true
-	local scanned_here = false
-	queue_resume()
-	if #pool < RADAR.pool_target and not pool_busy then task.spawn(refill_pool) end
-	while alive and cfg.scan_on do
-		if not scanned_here then
-			wait_ready()
-			if not (alive and cfg.scan_on) then break end
-			wait_until(char_ok, 8)
-			local eggs = scan_here()
-			scanned_here = true
-			cfg.scanned = (tonumber(cfg.scanned) or 0) + 1
-			task.spawn(function() save_seen() save_cfg() end)
-			refresh_ui()
-			set_status(("%d eggs here"):format(#eggs))
-			log("scan %s: %d eggs", game.JobId:sub(1, 8), #eggs)
-			if not handle_matches(eggs) then break end
-			if not (alive and cfg.scan_on) then break end
-		end
-		if hop() then
-			local r = wait_teleport()
-			log("hop -> %s", r)
-			if r == "flooded" then
-				set_status("Teleport flooded, cooling down")
-				task.wait(12)
-			elseif r == "failed" then
-				task.wait(2)
+local function auto_steal_loop()
+	while alive and cfg.auto_steal do
+		local eggs = scan_here()
+		if #eggs > 0 then
+			local target = find_match(eggs)
+			if target then
+				run_steal(target)
+				skip[target.root] = os.clock() + 30
 			end
 		else
-			if hop_result == "pending" then hop_result = "idle" end
-			task.wait(1.5)
+			set_status("No valid wild eggs in server.")
+			task.wait(2)
 		end
+		task.wait(1)
 	end
-	running.scan = false
+end
+
+local function pet_finder_loop()
+	while alive and cfg.pet_finder do
+		local min_val = parse_amount(cfg.match_min) or 0
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr ~= lp and plr.Character then
+				for _, obj in ipairs(plr.Character:GetChildren()) do
+					if obj:IsA("Tool") and not is_bat(obj) then
+						local label = obj:FindFirstChildWhichIsA("TextLabel", true)
+						if label and parse_income(label.Text) >= min_val then
+							set_status("Targeting pet: " .. obj.Name)
+							run_steal({ holder = plr, income = parse_income(label.Text), root = obj })
+							break
+						end
+					end
+				end
+			end
+		end
+		task.wait(1)
+	end
 end
 
 local ACCENT, DIM = Color3.fromRGB(170, 90, 240), Color3.fromRGB(26, 22, 44)
 local WHITE = Color3.new(1, 1, 1)
 local cam = workspace.CurrentCamera
 local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
-local W, H = math.clamp(vp.X - 20, 280, 360), math.clamp(vp.Y - 60, 320, 480)
 
 function mk(class, props, parent)
 	local o = Instance.new(class)
@@ -1237,7 +921,7 @@ mk("UIListLayout", {
 	FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder,
 }, tabbar)
 
-TABS = { "Home", "Steal", "Finder", "Log", "Settings" }
+TABS = { "Home", "Auto Steal", "Pet Finder", "Log", "Settings" }
 pages, tab_buttons = {}, {}
 current_page = "Home"
 
@@ -1362,26 +1046,9 @@ function row_input(parent, text, key, on_change)
 	end)
 end
 
-function row_cycle(parent, text, key, options, on_change)
-	local b
-	local function refresh() b.Text = text .. ": " .. tostring(cfg[key]) end
-	b = row_button(parent, text, function()
-		local idx = 1
-		for i, o in ipairs(options) do
-			if o == cfg[key] then idx = i end
-		end
-		cfg[key] = options[idx % #options + 1]
-		refresh()
-		save_cfg()
-		if on_change then on_change() end
-	end)
-	refresh()
-end
-
 P = pages.Home
 local session_start = tick()
 local home_stats_label = row_note(P, "")
-local last_egg_label = row_note(P, "")
 row_button(P, "Rejoin", function() pcall(function() game:GetService("TeleportService"):Teleport(game.PlaceId, lp) end) end)
 row_button(P, "Server Hop", function() task.spawn(hop) end)
 
@@ -1395,100 +1062,23 @@ task.spawn(function()
 	end
 end)
 
-P = pages.Steal
-row_toggle(P, "Auto Steal", "auto_steal")
-row_toggle(P, "Anti Guard", "anti_guard")
-row_toggle(P, "Steal from other players", "bat_holders")
-row_cycle(P, "Move to egg", "move_mode", { "tp", "tween" })
-row_cycle(P, "Delivery method", "steps", { "3", "5", "8" })
-row_toggle(P, "Drop eggs at safe zone", "pause_after_steal")
-row_input(P, "Min value /s", "match_min")
-row_button(P, "Set Base Here", function()
-	local h = hrp()
-	if h then base_cf = h.CFrame; cfg.base = { base_cf:GetComponents() }; save_cfg(); notify("Base set") end
+P = pages["Auto Steal"]
+row_toggle(P, "Auto Steal (Auto-Pilot)", "auto_steal", function(v)
+	if v then task.spawn(auto_steal_loop) end
 end)
-row_button(P, "Set Safe Zone Here", function()
-	local h = hrp()
-	if h then safe_cf = h.CFrame; cfg.safe = { safe_cf:GetComponents() }; save_cfg(); notify("Safe Zone set") end
-end)
-row_button(P, "Steal All (Forest to Tundra)", function()
-	if busy then return end
-	task.spawn(function()
-		set_status("Starting Steal All...")
-		local max_attempts = 20
-		local attempts = 0
-		while alive and char_ok() and attempts < max_attempts do
-			attempts = attempts + 1
-			local eggs = scan_here()
-			if #eggs == 0 then
-				set_status("No wild eggs left in server")
-				break
-			end
-			table.sort(eggs, function(a,b) return a.income > b.income end)
-			local target = eggs[1]
-			set_status("Stealing " .. (target.egg and target.egg.name or target.root.Name))
-			local success = run_steal(target)
-			if not success then
-				skip[target.root] = os.clock() + 30
-			end
-			task.wait(1)
-		end
-		set_status("Steal All finished")
-	end)
-end)
-
-row_label(P, "Active Server Eggs")
-steal_list = mk("Frame", { Size = UDim2.new(1, -6, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = 10000, BackgroundTransparency = 1, ZIndex = 3 }, P)
-mk("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, steal_list)
-
-task.spawn(function()
-	while alive do
-		if current_page == "Steal" and not collapsed then
-			for _, c in ipairs(steal_list:GetChildren()) do
-				if c:IsA("TextButton") then c:Destroy() end
-			end
-			local eggs = scan_eggs()
-			table.sort(eggs, function(a,b) return a.income > b.income end)
-			for _, e in ipairs(eggs) do
-				local row = mk("TextButton", { Size = UDim2.new(1, 0, 0, 40), BackgroundColor3 = Color3.fromRGB(30, 25, 50), Text = "", ZIndex = 3 }, steal_list)
-				corner(row)
-				mk("TextLabel", { Size = UDim2.new(0.7, 0, 1, 0), Position = UDim2.fromOffset(10, 0), Text = ("%s - %s/s"):format(e.egg and e.egg.name or e.root.Name, fmt(e.income)), TextColor3 = WHITE, Font = Enum.Font.GothamBold, TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left, BackgroundTransparency = 1 }, row)
-				local steal_btn = mk("TextButton", { Size = UDim2.new(0.3, -10, 0, 24), Position = UDim2.new(0.7, 0, 0.5, -12), Text = "STEAL", BackgroundColor3 = Color3.fromRGB(60, 200, 140), TextColor3 = WHITE, Font = Enum.Font.GothamBold, TextSize = 12 }, row)
-				steal_btn.MouseButton1Click:Connect(function() task.spawn(run_steal, e) end)
-			end
-		end
-		task.wait(2)
-	end
-end)
-
-P = pages.Finder
-row_toggle(P, "Scan All Servers (Hop)", "scan_on", function(v)
+row_toggle(P, "Auto Server Hop", "scan_on", function(v)
 	if v and not running.scan then queue_resume(); task.spawn(scan_loop) end
 end)
-row_input(P, "Min Value /s", "min_show", refresh_ui)
-row_label(P, "Found Eggs")
+row_toggle(P, "Steal from players (Bat)", "bat_holders")
+row_cycle(P, "Move to egg", "move_mode", { "tp", "tween" })
+row_input(P, "Min value /s", "match_min")
 
-finder_list = mk("Frame", { Size = UDim2.new(1, -6, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = 10000, BackgroundTransparency = 1, ZIndex = 3 }, P)
-mk("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, finder_list)
-
-task.spawn(function()
-	while alive do
-		if current_page == "Finder" and not collapsed then
-			for _, c in ipairs(finder_list:GetChildren()) do
-				if c:IsA("TextButton") then c:Destroy() end
-			end
-			local rows = build_rows()
-			for _, e in ipairs(rows) do
-				local row = mk("TextButton", { Size = UDim2.new(1, 0, 0, 40), BackgroundColor3 = Color3.fromRGB(30, 25, 50), Text = "", ZIndex = 3 }, finder_list)
-				corner(row)
-				mk("TextLabel", { Size = UDim2.new(0.7, 0, 1, 0), Position = UDim2.fromOffset(10, 0), Text = ("%s - %s/s (%s)"):format(tostring(e.name), fmt(e.income), e.job:sub(1, 8)), TextColor3 = WHITE, Font = Enum.Font.GothamBold, TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left, BackgroundTransparency = 1 }, row)
-				local join_btn = mk("TextButton", { Size = UDim2.new(0.3, -10, 0, 24), Position = UDim2.new(0.7, 0, 0.5, -12), Text = "JOIN", BackgroundColor3 = ACCENT, TextColor3 = WHITE, Font = Enum.Font.GothamBold, TextSize = 12 }, row)
-				join_btn.MouseButton1Click:Connect(function() task.spawn(join_job, e.job) end)
-			end
-		end
-		task.wait(2)
-	end
+P = pages["Pet Finder"]
+row_toggle(P, "Auto Pet Steal", "pet_finder", function(v)
+	if v then task.spawn(pet_finder_loop) end
 end)
+row_input(P, "Min pet value /s", "match_min")
+row_label(P, "Detects pets held by other players and uses your bat to steal them automatically.")
 
 P = pages.Log
 log_label = mk("TextLabel", {
@@ -1506,7 +1096,7 @@ gui_dirty = true
 refresh_ui = function() gui_dirty = true end
 
 function stop_all()
-	cfg.scan_on, cfg.auto_steal = false, false
+	cfg.scan_on, cfg.auto_steal, cfg.pet_finder = false, false, false
 	steal_abort = true
 	save_cfg()
 	sync_toggles()
@@ -1516,11 +1106,9 @@ end
 function unload(save_flags)
 	alive = false
 	steal_abort = true
-	genv.RADAR_SPY_BUF = nil
 	if save_flags then
-		cfg.scan_on, cfg.auto_steal = false, false
+		cfg.scan_on, cfg.auto_steal, cfg.pet_finder = false, false, false
 		save_cfg()
-		if has_fs then pcall(writefile, RADAR.boot_file, boot_blob()) end
 	end
 	for _, c in ipairs(connections) do pcall(function() c:Disconnect() end) end
 	if gui then gui:Destroy() end
