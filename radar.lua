@@ -1,4 +1,4 @@
--- Luau | radar.lua v9 (Zone Filter) | Steal an Egg
+-- Luau | radar.lua v10 | Steal an Egg
 local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
 local TeleportService = game:GetService("TeleportService")
@@ -16,7 +16,7 @@ local boot = type(genv.RADAR_BOOT) == "table" and genv.RADAR_BOOT or nil
 genv.RADAR_BOOT = nil
 
 local RADAR = {
-	place_id = 10563114921, 
+	place_id = 10563114921,
 	self_url = "https://raw.githubusercontent.com/farxx-pixel/Luascripts/main/radar.lua",
 	bg_url = "https://raw.githubusercontent.com/farxx-pixel/Luascripts/main/bg.png",
 	cfg_file = "radar_cfg.json",
@@ -25,35 +25,35 @@ local RADAR = {
 	boot_file = "radar_boot.json",
 	src_file = "radar_src.lua",
 	bg_file = "radar_bg.png",
-	settle_min = 0.6,  
-	settle_max = 5,    
-	hop_wait = 12,     
-	ttl = 600,         
+	settle_min = 0.6,
+	settle_max = 5,
+	hop_wait = 12,
+	ttl = 600,
 	max_rows = 60,
-	pool_target = 12,  
-	pool_keep = 40,    
+	pool_target = 12,
+	pool_keep = 40,
 	log_max = 80,
 }
 
 local GAME = {
-	bat_pattern = "bat",   
-	prompt_radius = 15,    
-	hover = 3,             
-	step_wait = 0.12,      
-	drop_wait = 0.08,      
-	base_skip_radius = 250, 
+	bat_pattern = "bat",
+	prompt_radius = 15,
+	hover = 3,
+	step_wait = 0.12,
+	drop_wait = 0.08,
+	base_skip_radius = 250,
 	bat_timeout = 20,
 	grab_tries = 4,
 	spy_words = { "carry", "drop", "doff", "steal", "place" },
 }
 
 local cfg = {
-	scan_on = false, auto_steal = false, bat_holders = true, pause_after_steal = true, 
+	scan_on = false, auto_steal = false, bat_holders = true, pause_after_steal = true,
 	ping = true, webhook = "", match_min = "5b", match_max = "0", match_cats = "",
 	match_tier = "any", match_biomes = "", show_tier = "any", min_show = "0", max_show = "0",
-	cats = "", highlight = false, anti_afk = true, scanned = 0, steps = "3", move_mode = "tp",     
+	cats = "", highlight = false, anti_afk = true, scanned = 0, steps = "3", move_mode = "tp",
 	tween_speed = "150", drop_key = "", drop_action = false, self_url = "", bg_on = true,
-	bg_url = "", bg_loaded_url = "", base = nil, safe = nil,
+	bg_url = "", bg_loaded_url = "", base = nil, safe = nil, zone_strict = false,
 }
 
 local SUFFIX = { [""] = 1, k = 1e3, m = 1e6, b = 1e9, t = 1e12, qa = 1e15, qi = 1e18 }
@@ -161,7 +161,6 @@ for line in EGG_RAW:gmatch("[^\n]+") do
 end
 table.sort(EGG_DB, function(a, b) return #a.key > #b.key end)
 
--- FIXED: Strictly enforce main progression zones (Forest to Tundra)
 local VALID_BIOMES = {
 	["forest"] = true, ["lake"] = true, ["desert"] = true, ["jungle"] = true,
 	["snow"] = true, ["volcano"] = true, ["abyss ocean"] = true, ["prehistoric"] = true,
@@ -203,7 +202,7 @@ local function log(f, ...)
 end
 
 local has_fs = typeof(writefile) == "function" and typeof(readfile) == "function" and typeof(isfile) == "function"
-local mem = genv.RADAR_MEM or {} 
+local mem = genv.RADAR_MEM or {}
 genv.RADAR_MEM = mem
 
 local function read_json(path)
@@ -396,9 +395,9 @@ local function scan_eggs()
 		e.egg = match_egg(e.text)
 		e.prompt = e.root:FindFirstChildWhichIsA("ProximityPrompt", true)
 		e.pos = pos_of(e.root)
-		
-		if not e.pos or is_in_base(e.root) then 
-			table.remove(out, i) 
+
+		if not e.pos or is_in_base(e.root) then
+			table.remove(out, i)
 		end
 	end
 	return out
@@ -423,7 +422,7 @@ local function wait_ready()
 	end
 end
 
-local seen = {} 
+local seen = {}
 
 do
 	local d = (boot and type(boot.seen) == "table") and boot.seen or read_json(RADAR.seen_file)
@@ -502,7 +501,7 @@ if boot and type(boot.pool) == "table" then
 	end
 end
 local pool_busy = false
-local hop_result = "idle" 
+local hop_result = "idle"
 
 local function mark_visited(id)
 	visited[id] = os.time()
@@ -525,26 +524,29 @@ local function fetch_servers(order)
 	local url = ("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=%s&excludeFullGames=true&limit=100")
 		:format(game.PlaceId, order)
 	local body = http_get(url)
-	if not body then return nil end
+	if not body then return nil, "no body" end
 	local ok, data = pcall(HttpService.JSONDecode, HttpService, body)
 	if ok and type(data) == "table" and type(data.data) == "table" then return data.data end
+	return nil, "decode failed"
 end
 
 local function refill_pool()
 	if pool_busy then return 0 end
 	pool_busy = true
-	local results, pending = {}, 2
+	local results, pending, errors = {}, 2, {}
 	for _, order in ipairs({ "Asc", "Desc" }) do
 		task.spawn(function()
-			local list = fetch_servers(order)
-			if list then
+			local ok, list, err = pcall(fetch_servers, order)
+			if ok and list then
 				for _, s in ipairs(list) do results[#results + 1] = s end
+			else
+				errors[#errors + 1] = tostring(list or err or "nil")
 			end
 			pending -= 1
 		end)
 	end
 	local t0 = os.clock()
-	while pending > 0 and os.clock() - t0 < 8 do task.wait(0.05) end
+	while pending > 0 and os.clock() - t0 < 10 do task.wait(0.05) end
 	local have, fresh = {}, {}
 	for _, id in ipairs(pool) do have[id] = true end
 	for _, s in ipairs(results) do
@@ -559,6 +561,8 @@ local function refill_pool()
 		fresh[i], fresh[j] = fresh[j], fresh[i]
 	end
 	for _, id in ipairs(fresh) do pool[#pool + 1] = id end
+	if #errors > 0 then log("refill_pool errors: %s", table.concat(errors, ", ")) end
+	log("refill_pool: +%d servers (pool=%d)", #fresh, #pool)
 	pool_busy = false
 	return #fresh
 end
@@ -580,31 +584,51 @@ local function boot_blob()
 	return HttpService:JSONEncode({ cfg = cfg, pool = p, visited = visited, seen = seen_arr })
 end
 
+local function boot_blob_compact()
+	local p = {}
+	for i = 1, math.min(#pool, 20) do p[i] = pool[i] end
+	local v, n = {}, 0
+	for k, t in pairs(visited) do
+		if n >= 100 then break end
+		v[k] = t
+		n = n + 1
+	end
+	return HttpService:JSONEncode({ cfg = cfg, pool = p, visited = v })
+end
+
 local function resume_url()
 	return cfg.self_url ~= "" and cfg.self_url or RADAR.self_url
 end
 
 local queued = false
 local function queue_resume()
-	if typeof(queue_on_teleport) ~= "function" then return end
-	local blob = boot_blob()
+	if typeof(queue_on_teleport) ~= "function" then
+		if not queued then
+			log("queue_on_teleport unavailable - hop will not re-execute")
+			queued = true
+		end
+		return
+	end
 	if has_fs then
-		pcall(writefile, RADAR.boot_file, blob)
+		if not pcall(writefile, RADAR.boot_file, boot_blob()) then
+			log("writefile failed for boot blob")
+			return
+		end
 		if queued then return end
-		queued = true
-		queue_on_teleport(([[local g=(getgenv and getgenv()) or _G
+		local ok = pcall(queue_on_teleport, ([[local g=(getgenv and getgenv()) or _G
 local ok,d=pcall(function() return game:GetService("HttpService"):JSONDecode(readfile("%s")) end)
 if ok then g.RADAR_BOOT=d end
 local s
 if isfile and isfile("%s") then s=readfile("%s") end
 loadstring(s or game:HttpGet("%s"))()]]):format(RADAR.boot_file, RADAR.src_file, RADAR.src_file, resume_url()))
+		if ok then queued = true else log("queue_on_teleport (fs) failed") end
 	else
-		if queued then return end 
-		queued = true
-		blob = blob:gsub("%]==%]", "] ==]")
-		queue_on_teleport(([[local g=(getgenv and getgenv()) or _G
+		if queued then return end
+		local blob = boot_blob_compact():gsub("%]==%]", "] ==]")
+		local ok = pcall(queue_on_teleport, ([[local g=(getgenv and getgenv()) or _G
 g.RADAR_BOOT=game:GetService("HttpService"):JSONDecode([==[%s]==])
 loadstring(game:HttpGet("%s"))()]]):format(blob, resume_url()))
+		if ok then queued = true else log("queue_on_teleport (inline) failed") end
 	end
 end
 
@@ -633,6 +657,7 @@ local function hop()
 	end
 	if not id then
 		set_status("No servers returned, retrying")
+		log("hop: no servers after refill")
 		return false
 	end
 	if #pool < RADAR.pool_target and not pool_busy then task.spawn(refill_pool) end
@@ -713,7 +738,14 @@ local function fire_prompt(p)
 	if not ok then
 		ok = pcall(function()
 			p:InputHoldBegin()
-			task.wait(0.05)
+			task.wait(0.1)
+			p:InputHoldEnd()
+		end)
+	end
+	if not ok then
+		ok = pcall(function()
+			p:InputHoldBegin()
+			task.wait(0.6)
 			p:InputHoldEnd()
 		end)
 	end
@@ -741,12 +773,18 @@ local function tool_snapshot()
 	return s
 end
 
-local held_tool 
+local held_tool
 
 local function new_tool(baseline)
 	local c = lp.Character
 	if c then
 		for _, t in ipairs(c:GetChildren()) do
+			if t:IsA("Tool") and not baseline[t] and not is_bat(t) then return t end
+		end
+	end
+	local bp = lp:FindFirstChildOfClass("Backpack")
+	if bp then
+		for _, t in ipairs(bp:GetChildren()) do
 			if t:IsA("Tool") and not baseline[t] and not is_bat(t) then return t end
 		end
 	end
@@ -765,7 +803,14 @@ local function held_label()
 end
 
 local function holding(baseline)
-	return new_tool(baseline) ~= nil or held_label()
+	if new_tool(baseline) then return true end
+	local bp = lp:FindFirstChildOfClass("Backpack")
+	if bp then
+		for _, t in ipairs(bp:GetChildren()) do
+			if t:IsA("Tool") and not baseline[t] and not is_bat(t) then return true end
+		end
+	end
+	return held_label()
 end
 
 local function ground_cf(p)
@@ -806,16 +851,21 @@ end
 local function grab(e, baseline)
 	for _ = 1, GAME.grab_tries do
 		if steal_abort or not alive or not char_ok() then return false end
-		local p = (e.prompt and e.prompt.Parent and e.prompt.Enabled) and e.prompt or find_prompt_near(e.pos, GAME.prompt_radius)
+		local p = (e.prompt and e.prompt.Parent and e.prompt.Enabled) and e.prompt
+			or find_prompt_near(e.pos, GAME.prompt_radius)
+		if not p then
+			p = find_prompt_near(e.pos, GAME.prompt_radius * 2)
+		end
 		local at = (p and prompt_pos(p)) or e.pos
 		if not go(CFrame.new(at + Vector3.new(0, GAME.hover, 0))) then return false end
-		task.wait(0.08)
+		task.wait(0.1)
 		fire_prompt(p)
-		if wait_until(function() return holding(baseline) end, 0.8) then
+		if wait_until(function() return holding(baseline) end, 1.4) then
 			held_tool = new_tool(baseline)
 			return true
 		end
 		e.pos = pos_of(e.root) or e.pos
+		e.prompt = e.root and e.root:FindFirstChildWhichIsA("ProximityPrompt", true)
 	end
 	skip[e.root] = os.clock() + 30
 	return false
@@ -890,7 +940,7 @@ local function replay_action(a)
 	if r:IsA("RemoteEvent") then
 		return (pcall(r.FireServer, r, table.unpack(args, 1, n)))
 	end
-	task.spawn(pcall, r.InvokeServer, r, table.unpack(args, 1, n)) 
+	task.spawn(pcall, r.InvokeServer, r, table.unpack(args, 1, n))
 	return true
 end
 
@@ -950,8 +1000,9 @@ end
 
 local function deliver(baseline, income)
 	if not (safe_cf and base_cf) then
-		notify("Set your base and the safe zone first (Steal tab)")
-		return false, "route not set"
+		if not holding(baseline) then return false, "egg lost before route check" end
+		notify("No route set - holding the egg. Set base + safe in Steal tab.")
+		return true, "held without route"
 	end
 	local h = hrp()
 	if not h then return false, "no character" end
@@ -1143,20 +1194,28 @@ local function find_match(eggs)
 	local max_inc = parse_amount(cfg.match_max) or 0
 	local cats = split_list(cfg.match_cats)
 	local biomes = split_list(cfg.match_biomes)
-	local best
 	local h = hrp()
+	local best, best_score
 	for _, e in ipairs(eggs) do
 		local blocked = skip[e.root] and skip[e.root] > os.clock()
-		local dist_to_player = h and (e.pos - h.Position).Magnitude or 9999
-		
-		local valid_biome = e.egg and e.egg.biome and VALID_BIOMES[e.egg.biome:lower()]
-		
-		if valid_biome and e.holder ~= lp and not blocked and dist_to_player > 50 and not near_base(e.pos) and e.income >= min_inc
-			and (max_inc == 0 or e.income <= max_inc) and text_matches(e.text, cats)
+		local dist = h and (e.pos - h.Position).Magnitude or 9999
+		local zone_ok = true
+		if cfg.zone_strict and e.egg and e.egg.biome then
+			zone_ok = VALID_BIOMES[e.egg.biome:lower()] == true
+		end
+		if zone_ok and e.holder ~= lp and not blocked and dist > 15
+			and e.income >= min_inc
+			and (max_inc == 0 or e.income <= max_inc)
+			and text_matches(e.text, cats)
 			and tier_ok(e.egg and e.egg.rarity, cfg.match_tier)
-			and text_matches(e.egg and e.egg.biome:lower() or "", biomes)
+			and text_matches(e.egg and e.egg.biome and e.egg.biome:lower() or "", biomes)
 			and (not e.holder or cfg.bat_holders) then
-			if not best or e.income > best.income then best = e end
+			local score = e.income
+			if e.holder then score = score * 0.6 end
+			score = score / (1 + dist / 200)
+			if not best_score or score > best_score then
+				best, best_score = e, score
+			end
 		end
 	end
 	return best
@@ -1244,10 +1303,12 @@ end
 local function steal_row(r)
 	for _, e in ipairs(scan_here()) do
 		if math.abs(e.income - r.income) < 1 and (e.egg and e.egg.name or e.root.Name) == r.name then
-			local valid_biome = e.egg and e.egg.biome and VALID_BIOMES[e.egg.biome:lower()]
-			if not valid_biome then
-				set_status("Egg is outside main zones (Forest to Tundra)")
-				return
+			if cfg.zone_strict and e.egg and e.egg.biome then
+				local ok = VALID_BIOMES[e.egg.biome:lower()] == true
+				if not ok then
+					set_status("Egg is outside main zones (Forest to Tundra)")
+					return
+				end
 			end
 			run_steal(e)
 			return
@@ -1259,6 +1320,7 @@ end
 local function scan_loop()
 	running.scan = true
 	local scanned_here = false
+	queue_resume()
 	if #pool < RADAR.pool_target and not pool_busy then task.spawn(refill_pool) end
 	while alive and cfg.scan_on do
 		if not scanned_here then
@@ -1271,16 +1333,21 @@ local function scan_loop()
 			task.spawn(function() save_seen() save_cfg() end)
 			refresh_ui()
 			set_status(("%d eggs here"):format(#eggs))
+			log("scan %s: %d eggs", game.JobId:sub(1, 8), #eggs)
 			if not handle_matches(eggs) then break end
 			if not (alive and cfg.scan_on) then break end
 		end
 		if hop() then
 			local r = wait_teleport()
+			log("hop -> %s", r)
 			if r == "flooded" then
 				set_status("Teleport flooded, cooling down")
 				task.wait(12)
+			elseif r == "failed" then
+				task.wait(2)
 			end
 		else
+			if hop_result == "pending" then hop_result = "idle" end
 			task.wait(1.5)
 		end
 	end
@@ -1695,7 +1762,10 @@ function stop_all()
 end
 
 row_toggle(P, "Scan all servers (hop)", "scan_on", function(v)
-	if v and not running.scan then task.spawn(scan_loop) end
+	if v and not running.scan then
+		queue_resume()
+		task.spawn(scan_loop)
+	end
 end)
 row_toggle(P, "Auto steal on match", "auto_steal")
 row_toggle(P, "Ping on match", "ping")
@@ -1704,6 +1774,7 @@ row_input(P, "Show min $/s", "min_show", refresh_ui)
 row_input(P, "Show max $/s (0 = none)", "max_show", refresh_ui)
 row_input(P, "Show categories (a,b)", "cats", refresh_ui)
 row_cycle(P, "Show min rarity", "show_tier", TIER_OPTIONS, refresh_ui)
+row_toggle(P, "Strict zone filter (only known biomes)", "zone_strict", refresh_ui)
 row_button(P, "Scan this server now", function()
 	task.spawn(function()
 		wait_ready()
@@ -1731,6 +1802,7 @@ row_cycle(P, "Match min rarity", "match_tier", TIER_OPTIONS)
 row_input(P, "Match biomes (a,b)", "match_biomes")
 row_toggle(P, "Bat eggs held by players", "bat_holders")
 row_toggle(P, "Pause scan after a steal", "pause_after_steal")
+row_toggle(P, "Strict zone filter", "zone_strict")
 
 row_label(P, "Route: egg > long steps > safe zone > base")
 row_input(P, "Long steps (each drops + grabs)", "steps")
@@ -1863,7 +1935,7 @@ function unload(save_flags)
 	steal_abort = true
 	genv.RADAR_SPY_BUF = nil
 	if save_flags then
-		cfg.scan_on, cfg.auto_steal = false, false 
+		cfg.scan_on, cfg.auto_steal = false, false
 		save_cfg()
 		if has_fs then pcall(writefile, RADAR.boot_file, boot_blob()) end
 	end
@@ -2021,6 +2093,9 @@ end
 show_page("Radar")
 set_status("Ready")
 load_bg()
-if cfg.scan_on then task.spawn(scan_loop) end
+if cfg.scan_on then
+	queue_resume()
+	task.spawn(scan_loop)
+end
 log("Loaded. fs=%s queue=%s fireprompt=%s hook=%s", tostring(has_fs), tostring(typeof(queue_on_teleport) == "function"),
 	tostring(typeof(fireproximityprompt) == "function"), tostring(typeof(hookmetamethod) == "function"))
