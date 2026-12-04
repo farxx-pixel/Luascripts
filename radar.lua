@@ -1,4 +1,4 @@
--- Luau | radar.lua v13 | Steal an Egg (Strict Prompt Filter + Zone Check)
+-- Luau | radar.lua v14 | Clean & Strict
 local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
 local TeleportService = game:GetService("TeleportService")
@@ -44,16 +44,15 @@ local GAME = {
 	base_skip_radius = 250,
 	bat_timeout = 20,
 	grab_tries = 4,
-	spy_words = { "carry", "drop", "doff", "steal", "place" },
 }
 
 local cfg = {
 	scan_on = false, auto_steal = false, bat_holders = true, pause_after_steal = true,
-	ping = true, webhook = "", match_min = "5b", match_max = "0", match_cats = "",
-	match_tier = "any", match_biomes = "", show_tier = "any", min_show = "0", max_show = "0",
-	cats = "", highlight = false, anti_afk = true, scanned = 0, steps = "3", move_mode = "tp",
-	tween_speed = "150", drop_key = "", drop_action = false, self_url = "", bg_on = true,
-	bg_url = "", bg_loaded_url = "", base = nil, safe = nil, zone_strict = true,
+	ping = true, webhook = "", match_min = "5b", match_tier = "any", 
+	min_show = "0", highlight = false, anti_afk = true, scanned = 0, 
+	steps = "3", move_mode = "tp", tween_speed = "150", drop_key = "", 
+	drop_action = false, self_url = "", bg_on = true, bg_loaded_url = "", 
+	base = nil, safe = nil,
 }
 
 local SUFFIX = { [""] = 1, k = 1e3, m = 1e6, b = 1e9, t = 1e12, qa = 1e15, qi = 1e18 }
@@ -95,23 +94,6 @@ local function age_text(s)
 	s = math.max(0, math.floor(s))
 	if s < 60 then return s .. "s" end
 	return math.floor(s / 60) .. "m" .. (s % 60) .. "s"
-end
-
-local function split_list(s)
-	local t = {}
-	for c in tostring(s):gmatch("[^,]+") do
-		c = c:lower():match("^%s*(.-)%s*$")
-		if c ~= "" then t[#t + 1] = c end
-	end
-	return t
-end
-
-local function text_matches(text, cats)
-	if #cats == 0 then return true end
-	for _, c in ipairs(cats) do
-		if text:find(c, 1, true) then return true end
-	end
-	return false
 end
 
 local EGG_RAW = [[
@@ -160,13 +142,6 @@ for line in EGG_RAW:gmatch("[^\n]+") do
 	end
 end
 table.sort(EGG_DB, function(a, b) return #a.key > #b.key end)
-
-local VALID_BIOMES = {
-	["forest"] = true, ["lake"] = true, ["desert"] = true, ["jungle"] = true,
-	["snow"] = true, ["volcano"] = true, ["abyss ocean"] = true, ["prehistoric"] = true,
-	["stormlands"] = true, ["cosmic"] = true, ["cherry blossom"] = true, ["titan temple"] = true,
-	["angels & demons"] = true, ["enchanted forest"] = true, ["alien planet"] = true, ["tundra (limited)"] = true
-}
 
 local function match_egg(text)
 	local hay = norm(text)
@@ -442,7 +417,7 @@ local function scan_eggs()
 			steal_prompt = get_steal_prompt(e.root, e.pos)
 		end
 		
-		-- Discard if not in a valid position, inside a base, missing the Steal prompt, or near the Safe Zone
+		-- Strict filter: Drop if inside base, missing Steal prompt, or too close to safe zone
 		if not e.pos or in_base or not steal_prompt or is_near_safe_zone(e.pos) then 
 			table.remove(out, i) 
 		else
@@ -512,13 +487,9 @@ end
 
 local function build_rows()
 	local min_inc = parse_amount(cfg.min_show) or 0
-	local max_inc = parse_amount(cfg.max_show) or 0
-	local cats = split_list(cfg.cats)
 	local rows, now = {}, os.time()
 	for _, e in pairs(seen) do
-		if now - e.ts <= RADAR.ttl and e.income >= min_inc and (max_inc == 0 or e.income <= max_inc)
-			and tier_ok(e.rarity, cfg.show_tier)
-			and text_matches((tostring(e.name) .. " " .. tostring(e.text)):lower(), cats) then
+		if now - e.ts <= RADAR.ttl and e.income >= min_inc then
 			rows[#rows + 1] = e
 		end
 	end
@@ -732,36 +703,18 @@ local function wait_teleport()
 	return r
 end
 
-local function join_job(job)
-	if job == game.JobId then
-		set_status("You are already in that server")
-		return
-	end
-	cfg.scan_on = false
-	mark_visited(job)
-	persist_all()
-	sync_toggles()
-	set_status("Joining " .. job:sub(1, 8))
-	hop_result = "pending"
-	if not pcall(TeleportService.TeleportToPlaceInstance, TeleportService, game.PlaceId, job, lp) then hop_result = "idle" end
-end
-
 local rp = RaycastParams.new()
 rp.FilterType = Enum.RaycastFilterType.Exclude
 
 local function find_prompt_near(pos, radius)
 	local best, bd
 	for p in pairs(prompts) do
-		if p:IsDescendantOf(workspace) then
-			if p.Enabled then
-				local pp = get_prompt_pos(p)
-				if pp then
-					local d = (pp - pos).Magnitude
-					if d <= radius and (not bd or d < bd) then best, bd = p, d end
-				end
+		if p:IsDescendantOf(workspace) and p.Enabled and (p.Name == "CarryAreaEgg" or p.ActionText:lower():find("steal")) then
+			local pp = get_prompt_pos(p)
+			if pp then
+				local d = (pp - pos).Magnitude
+				if d <= radius and (not bd or d < bd) then best, bd = p, d end
 			end
-		else
-			prompts[p] = nil
 		end
 	end
 	return best
@@ -795,10 +748,6 @@ local function fire_prompt(p)
 		p.RequiresLineOfSight = los
 	end)
 	return ok
-end
-
-local function near_base(pos)
-	return base_cf ~= nil and (pos - base_cf.Position).Magnitude < GAME.base_skip_radius
 end
 
 local function is_bat(t) return t.Name:lower():find(GAME.bat_pattern, 1, true) ~= nil end
@@ -927,64 +876,6 @@ local function resolve_path(t)
 	return n
 end
 
-local function ser_arg(a)
-	local ty = typeof(a)
-	if ty == "number" then
-		if a ~= a or math.abs(a) == math.huge then return nil end
-		return { t = "v", v = a }
-	end
-	if ty == "string" or ty == "boolean" then return { t = "v", v = a } end
-	if ty == "nil" then return { t = "nil" } end
-	if ty == "Vector3" then return { t = "v3", x = a.X, y = a.Y, z = a.Z } end
-	if ty == "CFrame" then return { t = "cf", c = { a:GetComponents() } } end
-	if ty == "Instance" then
-		if a:IsA("Tool") and a.Parent == lp.Character then return { t = "held" } end
-		local p = path_of(a)
-		if p then return { t = "i", path = p } end
-	end
-	return nil
-end
-
-local function deser_arg(d)
-	if d.t == "v" then return true, d.v end
-	if d.t == "nil" then return true, nil end
-	if d.t == "v3" then return true, Vector3.new(d.x, d.y, d.z) end
-	if d.t == "cf" then
-		local c = cf_from(d.c)
-		return c ~= nil, c
-	end
-	if d.t == "held" then
-		local c = lp.Character
-		local t = c and ((held_tool and held_tool.Parent == c) and held_tool or c:FindFirstChildOfClass("Tool"))
-		return t ~= nil, t
-	end
-	if d.t == "i" and type(d.path) == "table" then
-		local n = resolve_path(d.path)
-		return n ~= nil, n
-	end
-	return false
-end
-
-local function replay_action(a)
-	local r = type(a.path) == "table" and resolve_path(a.path)
-	if not r or not (r:IsA("RemoteEvent") or r:IsA("RemoteFunction")) then return false end
-	local n = math.floor(num(a.n, 0))
-	if n < 0 or n > 20 or type(a.args) ~= "table" then return false end
-	local args = {}
-	for i = 1, n do
-		local d = a.args[i]
-		if type(d) ~= "table" then return false end
-		local ok, v = deser_arg(d)
-		if not ok then return false end
-		args[i] = v
-	end
-	if r:IsA("RemoteEvent") then
-		return (pcall(r.FireServer, r, table.unpack(args, 1, n)))
-	end
-	task.spawn(pcall, r.InvokeServer, r, table.unpack(args, 1, n))
-	return true
-end
-
 local function press_key(name)
 	local ok, code = pcall(function() return Enum.KeyCode[name] end)
 	if not ok or not code then return false end
@@ -999,16 +890,16 @@ end
 local function do_drop(baseline)
 	local function verified() return wait_until(function() return not holding(baseline) end, 1.0) end
 	
-	-- 1. Learned Action
-	if type(cfg.drop_action) == "table" and replay_action(cfg.drop_action) and verified() then return true end
-	
-	-- 2. Hardcoded Remote from dump
+	-- 1. Hardcoded Remote from dump
 	local rf = resolve_path({"ReplicatedStorage", "Packages", "Networking", "RF", "EggWorld", "AskFieldEggDrop"})
 	if rf and rf:IsA("RemoteFunction") then
 		local tool = held_tool or (new_tool(baseline))
 		pcall(function() rf:InvokeServer(tool) end)
 		if verified() then return true end
 	end
+
+	-- 2. Learned Action (if we somehow still need it)
+	if type(cfg.drop_action) == "table" and replay_action(cfg.drop_action) and verified() then return true end
 
 	-- 3. Key press
 	if cfg.drop_key ~= "" and press_key(cfg.drop_key) and verified() then return true end
@@ -1048,7 +939,7 @@ local function regrab(baseline, income)
 end
 
 local function drop_and_regrab(baseline, income)
-	if not do_drop(baseline) then return false, "drop not confirmed (learn a drop action or set a drop key)" end
+	if not do_drop(baseline) then return false, "drop not confirmed" end
 	task.wait(GAME.drop_wait)
 	if not regrab(baseline, income) then return false, "dropped egg not re-grabbed" end
 	return true
@@ -1057,7 +948,7 @@ end
 local function deliver(baseline, income)
 	if not (safe_cf and base_cf) then
 		if not holding(baseline) then return false, "egg lost before route check" end
-		notify("No route set - holding the egg. Set base + safe in Steal tab.")
+		notify("No route set - holding the egg.")
 		return true, "held without route"
 	end
 	local h = hrp()
@@ -1128,148 +1019,17 @@ local function steal_from_holder(egg)
 	return false, "timeout"
 end
 
-local spy_candidates = {}
-local spy_render = function() end
-
-local function install_spy()
-	if genv.RADAR_SPY_HOOKED then return true end
-	if typeof(hookmetamethod) ~= "function" or typeof(getnamecallmethod) ~= "function" then return false end
-	local wrap = typeof(newcclosure) == "function" and newcclosure or function(f) return f end
-	local cc = typeof(checkcaller) == "function" and checkcaller or function() return false end
-	local old
-	old = hookmetamethod(game, "__namecall", wrap(function(self, ...)
-		local buf = genv.RADAR_SPY_BUF
-		if buf then
-			local m = getnamecallmethod()
-			if (m == "FireServer" or m == "InvokeServer") and not cc() and #buf < 80 then
-				buf[#buf + 1] = { self, m, table.pack(...) }
-			end
-		end
-		return old(self, ...)
-	end))
-	genv.RADAR_SPY_HOOKED = true
-	return true
-end
-
-local function spy_word(name)
-	local n = name:lower()
-	for _, w in ipairs(GAME.spy_words) do
-		if n:find(w, 1, true) then return true end
-	end
-	return false
-end
-
-local function learn_drop(seconds)
-	if not install_spy() then
-		notify("No hookmetamethod here: set a Drop key in Settings instead")
-		return
-	end
-	genv.RADAR_SPY_BUF = {}
-	set_status(("Recording %ds: drop your egg by hand now"):format(seconds))
-	task.delay(seconds, function()
-		local buf = genv.RADAR_SPY_BUF or {}
-		genv.RADAR_SPY_BUF = nil
-		local uniq, matched, every = {}, {}, {}
-		for _, c in ipairs(buf) do
-			local inst, method, packed = c[1], c[2], c[3]
-			if typeof(inst) == "Instance" and (inst:IsA("RemoteEvent") or inst:IsA("RemoteFunction")) and packed.n <= 20 then
-				local p = path_of(inst)
-				local key = p and (table.concat(p, ".") .. "|" .. method)
-				if key and not uniq[key] then
-					uniq[key] = true
-					local args, ok = {}, true
-					for i = 1, packed.n do
-						local d = ser_arg(packed[i])
-						if not d then ok = false break end
-						args[i] = d
-					end
-					if ok then
-						local cand = {
-							path = p, method = method, n = packed.n, args = args,
-							label = ("%s:%s (%d args)"):format(inst.Name, method, packed.n),
-						}
-						every[#every + 1] = cand
-						if spy_word(inst.Name) then matched[#matched + 1] = cand end
-					end
-				end
-			end
-		end
-		spy_candidates = (#matched > 0) and matched or every
-		spy_render()
-		log("Learn drop: %d candidates (%d with carry/drop/steal in the name)", #spy_candidates, #matched)
-		set_status(#spy_candidates > 0 and "Pick the drop call in the Steal tab" or "Nothing recorded: try again, or set a Drop key")
-	end)
-end
-
-local function copy_text(s)
-	if typeof(setclipboard) == "function" then
-		pcall(setclipboard, s)
-		return true
-	end
-	return false
-end
-
-local function dump_prompts()
-	local h = hrp()
-	if not h then return end
-	local list = {}
-	for p in pairs(prompts) do
-		if p:IsDescendantOf(workspace) then
-			local pp = get_prompt_pos(p)
-			if pp then list[#list + 1] = { p = p, d = (pp - h.Position).Magnitude } end
-		end
-	end
-	table.sort(list, function(a, b) return a.d < b.d end)
-	local lines = {}
-	for i = 1, math.min(30, #list) do
-		local p = list[i].p
-		lines[#lines + 1] = ("%.1f studs | enabled=%s | action=[%s] object=[%s] hold=%s range=%s | %s"):format(
-			list[i].d, tostring(p.Enabled), p.ActionText, p.ObjectText, tostring(p.HoldDuration),
-			tostring(p.MaxActivationDistance), p:GetFullName())
-	end
-	local out = table.concat(lines, "\n")
-	print("--- nearby prompts ---\n" .. out)
-	log("Dumped %d prompts%s", #lines, copy_text(out) and " (copied)" or " (printed only)")
-end
-
-local function dump_eggs()
-	local lines = {}
-	for _, e in ipairs(scan_eggs()) do
-		lines[#lines + 1] = ("%s | %s/s | %s | holder=%s | pos=%s | root=%s | prompt=%s"):format(
-			e.egg and e.egg.name or "?", fmt(e.income), e.egg and e.egg.rarity or "?",
-			e.holder and e.holder.Name or "none", tostring(e.pos), e.root:GetFullName(),
-			e.prompt and e.prompt:GetFullName() or "none")
-	end
-	local out = table.concat(lines, "\n")
-	print("--- eggs here ---\n" .. out)
-	log("Dumped %d eggs%s", #lines, copy_text(out) and " (copied)" or " (printed only)")
-end
-
 local function find_match(eggs)
 	local min_inc = parse_amount(cfg.match_min) or 0
-	local max_inc = parse_amount(cfg.match_max) or 0
-	local cats = split_list(cfg.match_cats)
-	local biomes = split_list(cfg.match_biomes)
 	local h = hrp()
 	local best, best_score
 	for _, e in ipairs(eggs) do
 		local blocked = skip[e.root] and skip[e.root] > os.clock()
 		local dist = h and (e.pos - h.Position).Magnitude or 9999
-		
-		-- Strict biome enforcement: Must be in VALID_BIOMES
-		local zone_ok = false
-		if e.egg and e.egg.biome then
-			zone_ok = VALID_BIOMES[e.egg.biome:lower()] == true
-		elseif not e.egg then
-			zone_ok = not cfg.zone_strict
-		end
 
-		if zone_ok and e.holder ~= lp and not blocked and dist > 15
+		if e.holder ~= lp and not blocked and dist > 15
 			and e.income >= min_inc
-			and (max_inc == 0 or e.income <= max_inc)
-			and text_matches(e.text, cats)
 			and tier_ok(e.egg and e.egg.rarity, cfg.match_tier)
-			and text_matches(e.egg and e.egg.biome and e.egg.biome:lower() or "", biomes)
 			and (not e.holder or cfg.bat_holders) then
 			local score = e.income
 			if e.holder then score = score * 0.6 end
@@ -1315,7 +1075,7 @@ local function run_steal(egg)
 		end
 		set_status(("Stealing %s/s egg"):format(fmt(egg.income)))
 		local baseline = tool_snapshot()
-		if not grab(egg, baseline) then return false, "grab failed (no prompt in reach or not holding afterwards)" end
+		if not grab(egg, baseline) then return false, "grab failed (no prompt in reach)" end
 		return deliver(baseline, egg.income)
 	end)
 	busy = false
@@ -1359,23 +1119,6 @@ local function handle_matches(eggs)
 		eggs = scan_here()
 	end
 	return true
-end
-
-local function steal_row(r)
-	for _, e in ipairs(scan_here()) do
-		if math.abs(e.income - r.income) < 1 and (e.egg and e.egg.name or e.root.Name) == r.name then
-			if cfg.zone_strict and e.egg and e.egg.biome then
-				local ok = VALID_BIOMES[e.egg.biome:lower()] == true
-				if not ok then
-					set_status("Egg is outside main zones (Forest to Tundra)")
-					return
-				end
-			end
-			run_steal(e)
-			return
-		end
-	end
-	set_status("That egg is no longer here")
 end
 
 local function scan_loop()
@@ -1455,62 +1198,6 @@ sky_grad = mk("UIGradient", {
 	}),
 	Rotation = 90,
 }, sky)
-bg_image = mk("ImageLabel", {
-	Size = UDim2.fromScale(1.12, 1.12), Position = UDim2.fromScale(-0.06, -0.06), BackgroundTransparency = 1,
-	ScaleType = Enum.ScaleType.Crop, ImageTransparency = 0.05, Visible = false, Image = "",
-}, bg_layer)
-veil = mk("Frame", {
-	Size = UDim2.fromScale(1, 1), BackgroundColor3 = Color3.fromRGB(8, 6, 20), BorderSizePixel = 0,
-}, bg_layer)
-mk("UIGradient", {
-	Rotation = 0,
-	Transparency = NumberSequence.new({
-		NumberSequenceKeypoint.new(0, 0.18), NumberSequenceKeypoint.new(0.55, 0.45), NumberSequenceKeypoint.new(1, 0.72),
-	}),
-}, veil)
-
-petals = {}
-for i = 1, 14 do
-	local f = mk("Frame", {
-		Size = UDim2.fromOffset(math.random(5, 9), math.random(4, 7)), BorderSizePixel = 0,
-		BackgroundColor3 = Color3.fromRGB(255, math.random(150, 190), math.random(190, 215)),
-		BackgroundTransparency = 0.25 + math.random() * 0.35, Rotation = math.random(0, 360),
-	}, bg_layer)
-	corner(f, 4)
-	petals[i] = {
-		f = f, x = math.random() * W, y = math.random() * H, vx = math.random(-8, 8),
-		vy = math.random(16, 38), spin = math.random(-70, 70), ph = math.random() * 6.28,
-	}
-end
-
-function fetch_bin(url)
-	local req = request or http_request
-	if req then
-		local ok, r = pcall(req, { Url = url, Method = "GET" })
-		if ok and r and r.StatusCode == 200 and type(r.Body) == "string" and #r.Body > 100 then return r.Body end
-	end
-	local ok, body = pcall(function() return game:HttpGet(url) end)
-	if ok and type(body) == "string" and #body > 100 then return body end
-end
-
-function load_bg()
-	if not cfg.bg_on or not has_fs or typeof(getcustomasset) ~= "function" then return end
-	local url = cfg.bg_url ~= "" and cfg.bg_url or RADAR.bg_url
-	task.spawn(function()
-		if not isfile(RADAR.bg_file) or cfg.bg_loaded_url ~= url then
-			local body = fetch_bin(url)
-			if not body then return end
-			pcall(writefile, RADAR.bg_file, body)
-			cfg.bg_loaded_url = url
-			save_cfg()
-		end
-		local ok, asset = pcall(getcustomasset, RADAR.bg_file)
-		if ok and asset and alive then
-			bg_image.Image = asset
-			bg_image.Visible = true
-		end
-	end)
-end
 
 header = mk("Frame", { Size = UDim2.new(1, 0, 0, 28), BackgroundTransparency = 1, ZIndex = 2 }, frame)
 title = mk("TextLabel", {
@@ -1738,7 +1425,7 @@ detail_button("COPY JOB ID", 8, 284, 146, function()
 end)
 detail_steal = detail_button("STEAL THIS EGG", 8, 284, 182, function()
 	detail.Visible = false
-	if detail_row and detail_row.job == game.JobId then task.spawn(steal_row, detail_row) end
+	if detail_row and detail_row.job == game.JobId then task.spawn(run_steal, detail_row) end
 end)
 detail_steal.BackgroundColor3 = Color3.fromRGB(150, 40, 80)
 detail_join = detail_button("JOIN", 8, 140, 220, function()
@@ -1832,24 +1519,6 @@ row_toggle(P, "Auto steal on match", "auto_steal")
 row_toggle(P, "Ping on match", "ping")
 row_toggle(P, "Highlight + tag eggs here", "highlight")
 row_input(P, "Show min $/s", "min_show", refresh_ui)
-row_input(P, "Show max $/s (0 = none)", "max_show", refresh_ui)
-row_input(P, "Show categories (a,b)", "cats", refresh_ui)
-row_cycle(P, "Show min rarity", "show_tier", TIER_OPTIONS, refresh_ui)
-row_toggle(P, "Strict zone filter (only known biomes)", "zone_strict", refresh_ui)
-row_button(P, "Scan this server now", function()
-	task.spawn(function()
-		wait_ready()
-		local eggs = scan_here()
-		save_seen()
-		refresh_ui()
-		set_status(("%d eggs here"):format(#eggs))
-	end)
-end)
-row_button(P, "Clear list", function()
-	seen = {}
-	save_seen()
-	refresh_ui()
-end)
 row_label(P, "Radar list (tap an entry)")
 list_box.LayoutOrder = nxt()
 
@@ -1857,18 +1526,11 @@ P = pages.Steal
 row_label(P, "Match filter (ping + steal)")
 row_toggle(P, "Auto steal on match", "auto_steal")
 row_input(P, "Match min $/s", "match_min")
-row_input(P, "Match max $/s (0 = none)", "match_max")
-row_input(P, "Match categories (a,b)", "match_cats")
 row_cycle(P, "Match min rarity", "match_tier", TIER_OPTIONS)
-row_input(P, "Match biomes (a,b)", "match_biomes")
 row_toggle(P, "Bat eggs held by players", "bat_holders")
 row_toggle(P, "Pause scan after a steal", "pause_after_steal")
-row_toggle(P, "Strict zone filter", "zone_strict")
 
 row_label(P, "Route: egg > long steps > safe zone > base")
-row_input(P, "Long steps (each drops + grabs)", "steps")
-row_cycle(P, "Move mode", "move_mode", { "tp", "tween" })
-row_input(P, "Tween speed (studs/s)", "tween_speed")
 route_note = row_note(P, "")
 function refresh_route_note()
 	route_note.Text = ("Base: %s  |  Safe zone: %s"):format(base_cf and "set" or "NOT SET", safe_cf and "set" or "NOT SET")
@@ -1906,7 +1568,7 @@ row_button(P, "Go to base", function()
 	if base_cf then move_to(base_cf) else notify("Set your base first") end
 end)
 
-row_label(P, "Drop action (used at every step)")
+row_label(P, "Drop Action")
 drop_note = row_note(P, "")
 function refresh_drop_note()
 	if type(cfg.drop_action) == "table" then
@@ -1914,51 +1576,11 @@ function refresh_drop_note()
 	elseif cfg.drop_key ~= "" then
 		drop_note.Text = "Drop: key " .. cfg.drop_key
 	else
-		drop_note.Text = "Drop: RemoteEvent/RF or UnequipTools fallback"
+		drop_note.Text = "Drop: Native RF fallback"
 	end
 end
 refresh_drop_note()
 row_input(P, "Drop key (optional, e.g. G)", "drop_key", refresh_drop_note)
-row_button(P, "Learn drop (10s): drop an egg by hand", function() learn_drop(10) end)
-spy_box = mk("Frame", {
-	Size = UDim2.new(1, -6, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = nxt(),
-	BackgroundTransparency = 1, ZIndex = 3,
-}, P)
-mk("UIListLayout", { Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder }, spy_box)
-spy_render = function()
-	for _, c in ipairs(spy_box:GetChildren()) do
-		if c:IsA("TextButton") then c:Destroy() end
-	end
-	for i, cand in ipairs(spy_candidates) do
-		if i > 8 then break end
-		local b = mk("TextButton", {
-			Size = UDim2.new(1, 0, 0, 24), LayoutOrder = i, Text = "use: " .. cand.label, ZIndex = 3,
-			BackgroundColor3 = Color3.fromRGB(80, 40, 90), TextColor3 = WHITE, Font = Enum.Font.Gotham, TextSize = 11,
-			TextTruncate = Enum.TextTruncate.AtEnd,
-		}, spy_box)
-		corner(b)
-		b.MouseButton1Click:Connect(function()
-			cfg.drop_action = cand
-			save_cfg()
-			refresh_drop_note()
-			notify("Drop action saved")
-		end)
-	end
-end
-row_button(P, "Test drop (hold an egg first)", function()
-	task.spawn(function()
-		local ok = do_drop({})
-		set_status(ok and "Drop worked" or "Drop did not release the egg")
-	end)
-end)
-row_button(P, "Clear learned drop action", function()
-	cfg.drop_action = false
-	save_cfg()
-	refresh_drop_note()
-end)
-row_label(P, "Discovery (copies text, paste it to me)")
-row_button(P, "Dump nearby prompts", dump_prompts)
-row_button(P, "Dump eggs here", dump_eggs)
 
 P = pages.Log
 log_label = mk("TextLabel", {
@@ -1980,14 +1602,6 @@ row_toggle(P, "Anti-AFK", "anti_afk", function(v)
 	end
 end)
 row_input(P, "Resume URL (blank = default)", "self_url")
-row_label(P, "Background art")
-row_toggle(P, "Anime background", "bg_on", function(v)
-	if v then load_bg() else bg_image.Visible = false end
-end)
-row_input(P, "Image URL (blank = default)", "bg_url", function()
-	cfg.bg_loaded_url = ""
-	load_bg()
-end)
 row_button(P, "Hop once", function() task.spawn(hop) end)
 row_button(P, "STOP ALL (scan + steal)", stop_all)
 
@@ -2032,17 +1646,7 @@ connections[#connections + 1] = RunService.Heartbeat:Connect(function(dt)
 	if collapsed or not gui.Enabled then return end
 	t_anim += dt
 	sky_grad.Rotation = 90 + math.sin(t_anim * 0.25) * 25
-	bg_image.Position = UDim2.fromScale(-0.06 + math.sin(t_anim * 0.31) * 0.025, -0.06 + math.cos(t_anim * 0.23) * 0.02)
-	bg_image.ImageTransparency = 0.05 + (math.sin(t_anim * 0.8) + 1) * 0.03
 	title_grad.Offset = Vector2.new(math.sin(t_anim * 0.9) * 0.5, 0)
-	for _, p in ipairs(petals) do
-		p.y += p.vy * dt
-		p.x += (p.vx + math.sin(t_anim * 1.3 + p.ph) * 14) * dt
-		if p.y > H + 10 then p.y = -10 p.x = math.random() * W end
-		if p.x > W + 10 then p.x = -10 elseif p.x < -10 then p.x = W + 10 end
-		p.f.Position = UDim2.fromOffset(p.x, p.y)
-		p.f.Rotation += p.spin * dt
-	end
 end)
 
 task.spawn(function()
@@ -2153,7 +1757,6 @@ do
 end
 show_page("Radar")
 set_status("Ready")
-load_bg()
 if cfg.scan_on then
 	queue_resume()
 	task.spawn(scan_loop)
