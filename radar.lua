@@ -1,8 +1,4 @@
--- Luau | radar.lua v4 (Anti-Cheat Inbuilt) | Roblox executor (Delta) | Steal an Egg solo radar
--- First run (also refreshes radar_src.lua, the local cache every hop resumes from without a network fetch):
---   local u="https://raw.githubusercontent.com/farxx-pixel/Luascripts/main/radar.lua" local s=game:HttpGet(u) pcall(writefile,"radar_src.lua",s) loadstring(s)()
--- Needs (all optional, features degrade): writefile/readfile, queue_on_teleport, fireproximityprompt, request, hookmetamethod (Learn drop only).
-
+-- Luau | radar.lua v6 (Fixed Register Limit) | Steal an Egg
 local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
 local TeleportService = game:GetService("TeleportService")
@@ -14,60 +10,11 @@ local TweenService = game:GetService("TweenService")
 local lp = Players.LocalPlayer
 while not lp do task.wait() lp = Players.LocalPlayer end
 
--- ==========================================
--- ANTI-CHEAT / EVASION WRAPPER
--- ==========================================
 local genv = (typeof(getgenv) == "function" and getgenv()) or _G
 if genv.RADAR_CLEANUP then pcall(genv.RADAR_CLEANUP) end
 local boot = type(genv.RADAR_BOOT) == "table" and genv.RADAR_BOOT or nil
 genv.RADAR_BOOT = nil
 
-pcall(function()
-    -- 1. WalkSpeed Spoofer (Anti-Speed Check)
-    if typeof(hookmetamethod) == "function" then
-        local oldIndex
-        oldIndex = hookmetamethod(game, "__index", function(self, key)
-            if key == "WalkSpeed" and self:IsA("Humanoid") and self.Parent == lp.Character then
-                return 16 -- Spoofs speed to default so the server doesn't flag you
-            end
-            return oldIndex(self, key)
-        end)
-    end
-
-    -- 2. Telemetry Spoofer & Rate Limiter & Spy Hook
-    if typeof(hookmetamethod) == "function" and typeof(getnamecallmethod) == "function" then
-        local wrap = typeof(newcclosure) == "function" and newcclosure or function(f) return f end
-        local cc = typeof(checkcaller) == "function" and checkcaller or function() return false end
-        local old
-        old = hookmetamethod(game, "__namecall", wrap(function(self, ...)
-            local m = getnamecallmethod()
-            if not cc() and (m == "FireServer" or m == "InvokeServer") then
-                -- Telemetry Spoof (blinds the anti-cheat)
-                if self.Name == "SubmitIdleHop" then
-                    return old(self, math.random(100000, 999999), tick())
-                end
-                
-                -- Rate Limiter (20ms min delay to prevent remote spam ban)
-                local now = os.clock()
-                if genv._lastRemoteFire and now - genv._lastRemoteFire < 0.02 then
-                    return
-                end
-                genv._lastRemoteFire = now
-                
-                -- Original Script Spy Logic (for learning drop actions)
-                local buf = genv.RADAR_SPY_BUF
-                if buf and #buf < 80 then
-                    buf[#buf + 1] = { self, m, table.pack(...) }
-                end
-            end
-            return old(self, ...)
-        end))
-        genv.RADAR_SPY_HOOKED = true
-    end
-end)
--- ==========================================
-
--- ===== project values =====
 local RADAR = {
 	place_id = 10563114921, 
 	self_url = "https://raw.githubusercontent.com/farxx-pixel/Luascripts/main/radar.lua",
@@ -101,38 +48,14 @@ local GAME = {
 }
 
 local cfg = {
-	scan_on = false,
-	auto_steal = false,
-	bat_holders = true,
-	pause_after_steal = true, 
-	ping = true,
-	webhook = "",
-	match_min = "5b",
-	match_max = "0",
-	match_cats = "",
-	match_tier = "any",
-	match_biomes = "",
-	show_tier = "any",
-	min_show = "0",
-	max_show = "0",
-	cats = "",
-	highlight = false,
-	anti_afk = true,
-	scanned = 0,
-	steps = "3",          
-	move_mode = "tp",     
-	tween_speed = "150",  
-	drop_key = "",        
-	drop_action = false,  
-	self_url = "",        
-	bg_on = true,
-	bg_url = "",
-	bg_loaded_url = "",
-	base = nil,
-	safe = nil,
+	scan_on = false, auto_steal = false, bat_holders = true, pause_after_steal = true, 
+	ping = true, webhook = "", match_min = "5b", match_max = "0", match_cats = "",
+	match_tier = "any", match_biomes = "", show_tier = "any", min_show = "0", max_show = "0",
+	cats = "", highlight = false, anti_afk = true, scanned = 0, steps = "3", move_mode = "tp",     
+	tween_speed = "150", drop_key = "", drop_action = false, self_url = "", bg_on = true,
+	bg_url = "", bg_loaded_url = "", base = nil, safe = nil,
 }
 
--- ===== pure helpers =====
 local SUFFIX = { [""] = 1, k = 1e3, m = 1e6, b = 1e9, t = 1e12, qa = 1e15, qi = 1e18 }
 
 local function parse_income(text)
@@ -332,10 +255,6 @@ do
 		end
 	end
 	base_cf, safe_cf = cf_from(cfg.base), cf_from(cfg.safe)
-end
-
-if game.PlaceId ~= RADAR.place_id then
-	notify("PlaceId " .. tostring(game.PlaceId) .. " differs from the configured one; scanning may not find eggs")
 end
 
 local function hrp()
@@ -1084,7 +1003,23 @@ local spy_candidates = {}
 local spy_render = function() end
 
 local function install_spy()
-	return genv.RADAR_SPY_HOOKED == true
+	if genv.RADAR_SPY_HOOKED then return true end
+	if typeof(hookmetamethod) ~= "function" or typeof(getnamecallmethod) ~= "function" then return false end
+	local wrap = typeof(newcclosure) == "function" and newcclosure or function(f) return f end
+	local cc = typeof(checkcaller) == "function" and checkcaller or function() return false end
+	local old
+	old = hookmetamethod(game, "__namecall", wrap(function(self, ...)
+		local buf = genv.RADAR_SPY_BUF
+		if buf then
+			local m = getnamecallmethod()
+			if (m == "FireServer" or m == "InvokeServer") and not cc() and #buf < 80 then
+				buf[#buf + 1] = { self, m, table.pack(...) }
+			end
+		end
+		return old(self, ...)
+	end))
+	genv.RADAR_SPY_HOOKED = true
+	return true
 end
 
 local function spy_word(name)
@@ -1326,33 +1261,33 @@ local cam = workspace.CurrentCamera
 local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
 local W, H = math.clamp(vp.X - 20, 280, 360), math.clamp(vp.Y - 60, 320, 480)
 
-local function mk(class, props, parent)
+function mk(class, props, parent)
 	local o = Instance.new(class)
 	for k, v in pairs(props) do o[k] = v end
 	o.Parent = parent
 	return o
 end
 
-local function corner(o, r)
+function corner(o, r)
 	mk("UICorner", { CornerRadius = UDim.new(0, r or 6) }, o)
 end
 
-local function tween(o, goal, t)
+function tween(o, goal, t)
 	TweenService:Create(o, TweenInfo.new(t or 0.15, Enum.EasingStyle.Quad), goal):Play()
 end
 
-local gui = mk("ScreenGui", { Name = "EggRadar", ResetOnSpawn = false, DisplayOrder = 999 }, nil)
+gui = mk("ScreenGui", { Name = "EggRadar", ResetOnSpawn = false, DisplayOrder = 999 }, nil)
 
-local frame = mk("Frame", {
+frame = mk("Frame", {
 	Size = UDim2.fromOffset(W, H), Position = UDim2.new(0, 16, 0.08, 0),
 	BackgroundColor3 = Color3.fromRGB(14, 10, 28), BorderSizePixel = 0, Active = true, ClipsDescendants = true,
 }, gui)
 corner(frame, 10)
 mk("UIStroke", { Color = ACCENT, Thickness = 2, Transparency = 0.2 }, frame)
 
-local bg_layer = mk("Frame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ZIndex = 1 }, frame)
-local sky = mk("Frame", { Size = UDim2.fromScale(1, 1), BackgroundColor3 = WHITE, BorderSizePixel = 0 }, bg_layer)
-local sky_grad = mk("UIGradient", {
+bg_layer = mk("Frame", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ZIndex = 1 }, frame)
+sky = mk("Frame", { Size = UDim2.fromScale(1, 1), BackgroundColor3 = WHITE, BorderSizePixel = 0 }, bg_layer)
+sky_grad = mk("UIGradient", {
 	Color = ColorSequence.new({
 		ColorSequenceKeypoint.new(0, Color3.fromRGB(18, 12, 44)),
 		ColorSequenceKeypoint.new(0.55, Color3.fromRGB(70, 28, 96)),
@@ -1360,11 +1295,11 @@ local sky_grad = mk("UIGradient", {
 	}),
 	Rotation = 90,
 }, sky)
-local bg_image = mk("ImageLabel", {
+bg_image = mk("ImageLabel", {
 	Size = UDim2.fromScale(1.12, 1.12), Position = UDim2.fromScale(-0.06, -0.06), BackgroundTransparency = 1,
 	ScaleType = Enum.ScaleType.Crop, ImageTransparency = 0.05, Visible = false, Image = "",
 }, bg_layer)
-local veil = mk("Frame", {
+veil = mk("Frame", {
 	Size = UDim2.fromScale(1, 1), BackgroundColor3 = Color3.fromRGB(8, 6, 20), BorderSizePixel = 0,
 }, bg_layer)
 mk("UIGradient", {
@@ -1374,7 +1309,7 @@ mk("UIGradient", {
 	}),
 }, veil)
 
-local petals = {}
+petals = {}
 for i = 1, 14 do
 	local f = mk("Frame", {
 		Size = UDim2.fromOffset(math.random(5, 9), math.random(4, 7)), BorderSizePixel = 0,
@@ -1388,7 +1323,7 @@ for i = 1, 14 do
 	}
 end
 
-local function fetch_bin(url)
+function fetch_bin(url)
 	local req = request or http_request
 	if req then
 		local ok, r = pcall(req, { Url = url, Method = "GET" })
@@ -1398,7 +1333,7 @@ local function fetch_bin(url)
 	if ok and type(body) == "string" and #body > 100 then return body end
 end
 
-local function load_bg()
+function load_bg()
 	if not cfg.bg_on or not has_fs or typeof(getcustomasset) ~= "function" then return end
 	local url = cfg.bg_url ~= "" and cfg.bg_url or RADAR.bg_url
 	task.spawn(function()
@@ -1417,13 +1352,13 @@ local function load_bg()
 	end)
 end
 
-local header = mk("Frame", { Size = UDim2.new(1, 0, 0, 28), BackgroundTransparency = 1, ZIndex = 2 }, frame)
-local title = mk("TextLabel", {
+header = mk("Frame", { Size = UDim2.new(1, 0, 0, 28), BackgroundTransparency = 1, ZIndex = 2 }, frame)
+title = mk("TextLabel", {
 	Size = UDim2.new(1, -44, 1, 0), Position = UDim2.fromOffset(10, 0), BackgroundTransparency = 1, ZIndex = 3,
 	Text = "EGG RADAR", TextColor3 = WHITE, Font = Enum.Font.GothamBlack,
 	TextSize = 16, TextXAlignment = Enum.TextXAlignment.Left,
 }, header)
-local title_grad = mk("UIGradient", {
+title_grad = mk("UIGradient", {
 	Color = ColorSequence.new({
 		ColorSequenceKeypoint.new(0, Color3.fromRGB(255, 130, 190)),
 		ColorSequenceKeypoint.new(0.5, WHITE),
@@ -1431,7 +1366,7 @@ local title_grad = mk("UIGradient", {
 	}),
 }, title)
 
-local dragging, drag_from, frame_from = false, nil, nil
+dragging, drag_from, frame_from = false, nil, nil
 header.InputBegan:Connect(function(input)
 	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
 		dragging, drag_from, frame_from = true, input.Position, frame.Position
@@ -1447,12 +1382,12 @@ connections[#connections + 1] = UserInputService.InputChanged:Connect(function(i
 	end
 end)
 
-local status_label = mk("TextLabel", {
+status_label = mk("TextLabel", {
 	Size = UDim2.new(1, -20, 0, 16), Position = UDim2.fromOffset(10, 26), BackgroundTransparency = 1, ZIndex = 3,
 	Text = "Starting", TextColor3 = Color3.fromRGB(200, 230, 255), Font = Enum.Font.GothamMedium,
 	TextSize = 12, TextTruncate = Enum.TextTruncate.AtEnd, TextXAlignment = Enum.TextXAlignment.Left,
 }, frame)
-local stats_label = mk("TextLabel", {
+stats_label = mk("TextLabel", {
 	Size = UDim2.new(1, -20, 0, 14), Position = UDim2.fromOffset(10, 42), BackgroundTransparency = 1, ZIndex = 3,
 	Text = "", TextColor3 = Color3.fromRGB(255, 170, 205), Font = Enum.Font.Gotham,
 	TextSize = 11, TextTruncate = Enum.TextTruncate.AtEnd, TextXAlignment = Enum.TextXAlignment.Left,
@@ -1462,18 +1397,18 @@ set_status = function(t)
 	log_dirty = true
 end
 
-local tabbar = mk("Frame", {
+tabbar = mk("Frame", {
 	Size = UDim2.new(1, -16, 0, 26), Position = UDim2.fromOffset(8, 62), BackgroundTransparency = 1, ZIndex = 3,
 }, frame)
 mk("UIListLayout", {
 	FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder,
 }, tabbar)
 
-local TABS = { "Radar", "Steal", "Log", "Settings" }
-local pages, tab_buttons = {}, {}
-local current_page = "Radar"
+TABS = { "Radar", "Steal", "Log", "Settings" }
+pages, tab_buttons = {}, {}
+current_page = "Radar"
 
-local function show_page(name)
+function show_page(name)
 	current_page = name
 	for n, p in pairs(pages) do p.Visible = (n == name) end
 	for n, b in pairs(tab_buttons) do
@@ -1499,10 +1434,10 @@ for i, name in ipairs(TABS) do
 	tb.MouseButton1Click:Connect(function() show_page(name) end)
 end
 
-local seq = 0
-local function nxt() seq += 1 return seq end
+seq = 0
+function nxt() seq += 1 return seq end
 
-local function row_label(parent, text)
+function row_label(parent, text)
 	return mk("TextLabel", {
 		Size = UDim2.new(1, -6, 0, 20), LayoutOrder = nxt(), BackgroundTransparency = 1, Text = text, ZIndex = 3,
 		TextColor3 = Color3.fromRGB(255, 150, 190), Font = Enum.Font.GothamBold, TextSize = 12,
@@ -1510,7 +1445,7 @@ local function row_label(parent, text)
 	}, parent)
 end
 
-local function row_note(parent, text)
+function row_note(parent, text)
 	return mk("TextLabel", {
 		Size = UDim2.new(1, -6, 0, 16), LayoutOrder = nxt(), BackgroundTransparency = 1, Text = text, ZIndex = 3,
 		TextColor3 = Color3.fromRGB(200, 200, 225), Font = Enum.Font.Gotham, TextSize = 11, TextWrapped = true,
@@ -1518,7 +1453,7 @@ local function row_note(parent, text)
 	}, parent)
 end
 
-local function row_button(parent, text, fn)
+function row_button(parent, text, fn)
 	local b = mk("TextButton", {
 		Size = UDim2.new(1, -6, 0, 28), LayoutOrder = nxt(), Text = text, BackgroundColor3 = DIM,
 		BackgroundTransparency = 0.2, TextColor3 = WHITE, Font = Enum.Font.Gotham, TextSize = 13, ZIndex = 3,
@@ -1531,8 +1466,8 @@ local function row_button(parent, text, fn)
 	return b
 end
 
-local toggle_refreshers = {}
-local function row_toggle(parent, text, key, on_change)
+toggle_refreshers = {}
+function row_toggle(parent, text, key, on_change)
 	local f = mk("TextButton", {
 		Size = UDim2.new(1, -6, 0, 30), LayoutOrder = nxt(), Text = "", BackgroundColor3 = DIM,
 		BackgroundTransparency = 0.25, AutoButtonColor = false, ZIndex = 3,
@@ -1575,7 +1510,7 @@ sync_toggles = function()
 	for _, f in ipairs(toggle_refreshers) do f(true) end
 end
 
-local function row_input(parent, text, key, on_change)
+function row_input(parent, text, key, on_change)
 	local f = mk("Frame", { Size = UDim2.new(1, -6, 0, 28), LayoutOrder = nxt(), BackgroundTransparency = 1, ZIndex = 3 }, parent)
 	mk("TextLabel", {
 		Size = UDim2.new(0.5, 0, 1, 0), BackgroundTransparency = 1, Text = text, TextColor3 = WHITE, ZIndex = 3,
@@ -1594,7 +1529,7 @@ local function row_input(parent, text, key, on_change)
 	end)
 end
 
-local function row_cycle(parent, text, key, options, on_change)
+function row_cycle(parent, text, key, options, on_change)
 	local b
 	local function refresh() b.Text = text .. ": " .. tostring(cfg[key]) end
 	b = row_button(parent, text, function()
@@ -1610,23 +1545,23 @@ local function row_cycle(parent, text, key, options, on_change)
 	refresh()
 end
 
-local detail = mk("Frame", {
+detail = mk("Frame", {
 	Size = UDim2.fromOffset(300, 268), Position = UDim2.new(0.5, -150, 0.5, -134),
 	BackgroundColor3 = Color3.fromRGB(14, 10, 22), BorderSizePixel = 0, Visible = false, ZIndex = 10, Active = true,
 }, frame)
 corner(detail, 8)
 mk("UIStroke", { Color = ACCENT, Thickness = 2 }, detail)
-local detail_title = mk("TextLabel", {
+detail_title = mk("TextLabel", {
 	Size = UDim2.new(1, -16, 0, 26), Position = UDim2.fromOffset(8, 6), BackgroundTransparency = 1, ZIndex = 11,
 	Text = "", TextColor3 = WHITE, Font = Enum.Font.GothamBold, TextSize = 15, TextXAlignment = Enum.TextXAlignment.Left,
 }, detail)
-local detail_info = mk("TextLabel", {
+detail_info = mk("TextLabel", {
 	Size = UDim2.new(1, -16, 0, 106), Position = UDim2.fromOffset(8, 34), BackgroundTransparency = 1, ZIndex = 11,
 	Text = "", TextColor3 = Color3.fromRGB(220, 220, 230), Font = Enum.Font.Gotham, TextSize = 12,
 	TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top,
 }, detail)
-local detail_row
-local function detail_button(text, x, w, y, fn)
+detail_row = nil
+function detail_button(text, x, w, y, fn)
 	local b = mk("TextButton", {
 		Size = UDim2.fromOffset(w, 30), Position = UDim2.fromOffset(x, y), Text = text, ZIndex = 11,
 		BackgroundColor3 = DIM, TextColor3 = WHITE, Font = Enum.Font.GothamBold, TextSize = 12,
@@ -1641,19 +1576,19 @@ detail_button("COPY JOB ID", 8, 284, 146, function()
 		notify("JobId copied")
 	end
 end)
-local detail_steal = detail_button("STEAL THIS EGG", 8, 284, 182, function()
+detail_steal = detail_button("STEAL THIS EGG", 8, 284, 182, function()
 	detail.Visible = false
 	if detail_row and detail_row.job == game.JobId then task.spawn(steal_row, detail_row) end
 end)
 detail_steal.BackgroundColor3 = Color3.fromRGB(150, 40, 80)
-local detail_join = detail_button("JOIN", 8, 140, 220, function()
+detail_join = detail_button("JOIN", 8, 140, 220, function()
 	detail.Visible = false
 	if detail_row then task.spawn(join_job, detail_row.job) end
 end)
 detail_join.BackgroundColor3 = Color3.fromRGB(150, 100, 20)
 detail_button("CLOSE", 152, 140, 220, function() detail.Visible = false end)
 
-local function open_details(r)
+function open_details(r)
 	detail_row = r
 	detail_title.Text = ("%s  %s/s"):format(tostring(r.name), fmt(r.income))
 	detail_info.Text = ("%s\n%s\nServer: %s/%s\nSeen %s ago\nJobId: %s"):format(
@@ -1666,15 +1601,15 @@ local function open_details(r)
 	detail.Visible = true
 end
 
-local P = pages.Radar
-local list_box = mk("Frame", {
+P = pages.Radar
+list_box = mk("Frame", {
 	Size = UDim2.new(1, -6, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = 100000,
 	BackgroundTransparency = 1, ZIndex = 3,
 }, P)
 mk("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, list_box)
 
-local row_pool, row_data = {}, {}
-local function get_row(i)
+row_pool, row_data = {}, {}
+function get_row(i)
 	local b = row_pool[i]
 	if b then return b end
 	b = mk("TextButton", {
@@ -1692,7 +1627,7 @@ local function get_row(i)
 	return b
 end
 
-local function render_list()
+function render_list()
 	local rows = build_rows()
 	local n = math.min(#rows, RADAR.max_rows)
 	for i = 1, n do
@@ -1716,10 +1651,10 @@ local function render_list()
 	end
 end
 
-local gui_dirty = true
+gui_dirty = true
 refresh_ui = function() gui_dirty = true end
 
-local function stop_all()
+function stop_all()
 	cfg.scan_on, cfg.auto_steal = false, false
 	steal_abort = true
 	save_cfg()
@@ -1769,8 +1704,8 @@ row_label(P, "Route: egg > long steps > safe zone > base")
 row_input(P, "Long steps (each drops + grabs)", "steps")
 row_cycle(P, "Move mode", "move_mode", { "tp", "tween" })
 row_input(P, "Tween speed (studs/s)", "tween_speed")
-local route_note = row_note(P, "")
-local function refresh_route_note()
+route_note = row_note(P, "")
+function refresh_route_note()
 	route_note.Text = ("Base: %s  |  Safe zone: %s"):format(base_cf and "set" or "NOT SET", safe_cf and "set" or "NOT SET")
 end
 row_button(P, "Set base here", function()
@@ -1807,8 +1742,8 @@ row_button(P, "Go to base", function()
 end)
 
 row_label(P, "Drop action (used at every step)")
-local drop_note = row_note(P, "")
-local function refresh_drop_note()
+drop_note = row_note(P, "")
+function refresh_drop_note()
 	if type(cfg.drop_action) == "table" then
 		drop_note.Text = "Drop: learned call " .. tostring(cfg.drop_action.label or "?")
 	elseif cfg.drop_key ~= "" then
@@ -1820,7 +1755,7 @@ end
 refresh_drop_note()
 row_input(P, "Drop key (optional, e.g. G)", "drop_key", refresh_drop_note)
 row_button(P, "Learn drop (10s): drop an egg by hand", function() learn_drop(10) end)
-local spy_box = mk("Frame", {
+spy_box = mk("Frame", {
 	Size = UDim2.new(1, -6, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = nxt(),
 	BackgroundTransparency = 1, ZIndex = 3,
 }, P)
@@ -1861,7 +1796,7 @@ row_button(P, "Dump nearby prompts", dump_prompts)
 row_button(P, "Dump eggs here", dump_eggs)
 
 P = pages.Log
-local log_label = mk("TextLabel", {
+log_label = mk("TextLabel", {
 	Size = UDim2.new(1, -6, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, LayoutOrder = nxt(), BackgroundTransparency = 1,
 	Text = "", TextColor3 = Color3.fromRGB(210, 220, 240), Font = Enum.Font.Code, TextSize = 11, TextWrapped = true,
 	TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top, ZIndex = 3,
@@ -1891,7 +1826,7 @@ end)
 row_button(P, "Hop once", function() task.spawn(hop) end)
 row_button(P, "STOP ALL (scan + steal)", stop_all)
 
-local function unload(save_flags)
+function unload(save_flags)
 	alive = false
 	steal_abort = true
 	genv.RADAR_SPY_BUF = nil
@@ -1906,8 +1841,8 @@ end
 genv.RADAR_CLEANUP = function() unload(false) end
 row_button(P, "Unload", function() unload(true) end)
 
-local collapsed = false
-local mini = mk("TextButton", {
+collapsed = false
+mini = mk("TextButton", {
 	Size = UDim2.fromOffset(26, 22), Position = UDim2.new(1, -32, 0, 3), Text = "-", ZIndex = 4,
 	BackgroundColor3 = DIM, TextColor3 = WHITE, Font = Enum.Font.GothamBold, TextSize = 14,
 }, frame)
@@ -1927,7 +1862,7 @@ mini.MouseButton1Click:Connect(function()
 	frame.Size = collapsed and UDim2.fromOffset(W, 28) or UDim2.fromOffset(W, H)
 end)
 
-local t_anim = 0
+t_anim = 0
 connections[#connections + 1] = RunService.Heartbeat:Connect(function(dt)
 	if collapsed or not gui.Enabled then return end
 	t_anim += dt
@@ -1964,15 +1899,7 @@ task.spawn(function()
 	end
 end)
 
-local marks = {}
-local function clear_marks()
-	for _, m in pairs(marks) do
-		m.h:Destroy()
-		m.b:Destroy()
-	end
-	marks = {}
-end
-
+marks = {}
 task.spawn(function()
 	while alive do
 		if cfg.highlight and index_ready then
@@ -2015,11 +1942,19 @@ task.spawn(function()
 				end
 			end
 		elseif next(marks) then
-			clear_marks()
+			for _, m in pairs(marks) do
+				m.h:Destroy()
+				m.b:Destroy()
+			end
+			marks = {}
 		end
 		task.wait(1.5)
 	end
-	clear_marks()
+	for _, m in pairs(marks) do
+		m.h:Destroy()
+		m.b:Destroy()
+	end
+	marks = {}
 end)
 
 connections[#connections + 1] = UserInputService.InputBegan:Connect(function(input, gp)
