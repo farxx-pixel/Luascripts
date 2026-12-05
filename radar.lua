@@ -17,7 +17,7 @@ local boot = type(genv.RADAR_BOOT) == "table" and genv.RADAR_BOOT or nil
 genv.RADAR_BOOT = nil
 
 local RADAR = {
-	version = "v15",
+	version = "v16.2",
 	place_id = 80978566387592, -- VERIFIED by probe log (start place is 10563114921)
 	self_url = "https://raw.githubusercontent.com/farxx-pixel/Luascripts/main/radar.lua",
 	bg_url = "https://raw.githubusercontent.com/farxx-pixel/Luascripts/main/bg.png",
@@ -53,6 +53,9 @@ local GAME = {
 		"RE/EggWorld/FieldEggGone", "RE/EggWorld/FieldEggCarry", "RE/EggWorld/FieldEggShifted",
 		"RE/EggWorld/FieldEggBatchShifted", "RE/EggWorld/OwnerDropped",
 	},
+	-- derived from a captured third-party steal log (NOT verified on your plot): egg dropped at the safe zone, delivery near base
+	safe_hint = Vector3.new(835.55, 67.58, -379.37),
+	base_hint = Vector3.new(567.60, 67.58, -382),
 	spy_names = { AskFieldEggCarry = true, AskFieldEggDrop = true, Trigger = true },
 	areas_path = { "World", "Areas" },
 	-- UNVERIFIED: tune after the probe output
@@ -71,11 +74,11 @@ local GAME = {
 
 local cfg = {
 	scan_on = false, auto_steal = false, bat_holders = true, pause_after_steal = true,
-	ping = true, webhook = "", match_min = "5b", match_tier = "any",
+	ping = true, webhook = "", match_min = "0", match_max = "0", match_tier = "any", cfg_ver = 2, only_mut = false, pregrab = true,
 	highlight = false, anti_afk = true, scanned = 0,
 	steps = "3", move_mode = "tp", tween_speed = "150", drop_each_step = false,
 	self_url = "", bg_on = true, base = nil, safe = nil,
-	sort = "Value", finder_tab = "Here", sweep_min = "0", sweep_tier = "any",
+	sort = "Value", finder_tab = "Here", sweep_min = "0", sweep_max = "0", sweep_tier = "any",
 	sweep_order = "Zone", sweep_zones = "all", sweep_unknown = true, sweep_loop = false,
 	weapon = "", log_remotes = false, show_rooms = true, show_unknown = true, try_carry_remote = true,
 }
@@ -217,6 +220,7 @@ end
 local S = {
 	alive = true, busy = false, abort = false, sweeping = false,
 	connections = {}, running = { scan = false }, skip = {}, stats = { ok = 0, fail = 0, matches = 0, value = 0 },
+	carry = { on = false, uid = nil, ts = 0 }, gone = {},
 	base_cf = nil, safe_cf = nil, held_tool = nil, live = {}, live_ts = 0, sweep_info = "",
 	pings = {},
 }
@@ -302,7 +306,19 @@ do
 			end
 		end
 	end
+	-- filters from older versions (e.g. the old 5b default) are reset once; after that only the player changes them
+	if type(src) ~= "table" or (tonumber(src.cfg_ver) or 0) < 2 then
+		cfg.match_min, cfg.match_max, cfg.match_tier, cfg.sweep_min, cfg.sweep_max, cfg.sweep_tier = "0", "0", "any", "0", "0", "any"
+	end
+	cfg.cfg_ver = 2
 	S.base_cf, S.safe_cf = cf_from(cfg.base), cf_from(cfg.safe)
+end
+
+-- income window: max "0" means no upper limit
+local function amount_ok(income, min_s, max_s)
+	local lo, hi = parse_amount(min_s) or 0, parse_amount(max_s) or 0
+	if income < lo then return false end
+	return hi <= 0 or income <= hi
 end
 
 -- compact value printer for logs and probes
@@ -662,11 +678,17 @@ function snap.fetch()
 			if type(r.Mutations) == "table" then
 				for _, m in ipairs(r.Mutations) do muts[#muts + 1] = tostring(m) end
 			end
+			local nat = r.BaseMutation and tostring(r.BaseMutation) or nil
+			if nat then
+				local have = false
+				for _, m in ipairs(muts) do if m == nat then have = true end end
+				if not have then table.insert(muts, 1, nat) end
+			end
 			local e = {
-				uid = r.Uid, key = r.Uid, field = true, rec = r, name = name, egg = egg, zone = zone,
+				natural = nat, uid = r.Uid, key = r.Uid, field = true, rec = r, name = name, egg = egg, zone = zone,
 				zone_txt = r.AreaId, slot_no = tonumber(tostring(r.NestId or ""):match("%d+")),
 				pos = snap_pos(r.BottomCFrame) or snap_pos(r.BoundsCFrame), muts = table.concat(muts, " + "),
-				scale = r.AssetScale, income = snap.estimate(name), parasite = r.HasParasite,
+				scale = tonumber(r.AssetScale) or tonumber(r.NestScale), income = snap.estimate(name), parasite = r.HasParasite,
 			}
 			e.est = e.income ~= nil
 			e.text = (e.muts ~= "" and (e.muts .. " ") or "") .. name
@@ -823,7 +845,7 @@ local function scan_here()
 	for i, e in ipairs(eggs) do
 		seen[game.JobId .. "|" .. i] = {
 			job = game.JobId, name = e.name, income = e.income or 0, unknown_income = e.income == nil,
-			mult = e.mult, est = e.est, muts = e.muts, rarity = e.egg and e.egg.rarity or nil, biome = e.zone and e.zone.name or (e.egg and e.egg.biome) or nil,
+			mult = e.mult, est = e.est, muts = e.muts, scale = e.scale, rarity = e.egg and e.egg.rarity or nil, biome = e.zone and e.zone.name or (e.egg and e.egg.biome) or nil,
 			gate = e.egg and e.egg.gate or nil, holder = e.holder and e.holder.Name or nil,
 			text = (e.text or ""):sub(1, 160), players = players, maxPlayers = maxp, ts = now,
 		}
@@ -854,20 +876,21 @@ local function sort_rows(rows, mode)
 	return rows
 end
 
-local function row_passes(income, unknown, rarity)
-	local min_inc = parse_amount(cfg.match_min) or 0
+local function row_passes(income, unknown, rarity, muts)
+	local limited = (parse_amount(cfg.match_min) or 0) > 0 or (parse_amount(cfg.match_max) or 0) > 0
 	if unknown then
-		if min_inc > 0 and not cfg.show_unknown then return false end
-	elseif (income or 0) < min_inc then
+		if limited and not cfg.show_unknown then return false end
+	elseif not amount_ok(income or 0, cfg.match_min, cfg.match_max) then
 		return false
 	end
+	if cfg.only_mut and (muts == nil or muts == "") then return false end
 	return tier_ok(rarity, cfg.match_tier) or (rarity == nil and cfg.match_tier == "any")
 end
 
 local function build_rows()
 	local rows, now = {}, os.time()
 	for _, e in pairs(seen) do
-		if now - e.ts <= RADAR.ttl and e.job ~= game.JobId and row_passes(e.income, e.unknown_income, e.rarity) then
+		if now - e.ts <= RADAR.ttl and e.job ~= game.JobId and row_passes(e.income, e.unknown_income, e.rarity, e.muts) then
 			rows[#rows + 1] = e
 		end
 	end
@@ -1135,6 +1158,13 @@ local function watch_events()
 		if re and re:IsA("RemoteEvent") then
 			S.connections[#S.connections + 1] = re.OnClientEvent:Connect(function(...)
 				snap.ts = 0
+				local a1 = ...
+				if name:find("FieldEggCarry", 1, true) and type(a1) == "table" then
+					-- VERIFIED shape (log): {IsCarrying=bool, Uid=, AssetCategory=, RunBackWakeDelayRequired=, AreaId=}
+					S.carry = { on = a1.IsCarrying == true, uid = a1.Uid, cat = a1.AssetCategory, ts = os.clock() }
+				elseif name:find("FieldEggGone", 1, true) and type(a1) == "string" then
+					S.gone[a1] = os.clock()
+				end
 				ui.dirty()
 				if cfg.log_remotes then
 					local parts = {}
@@ -1211,6 +1241,7 @@ end
 
 -- strong signals only unless a prompt is passed (grab verification may also accept "prompt consumed")
 local function holding(baseline, prompt)
+	if S.carry.on then return true end -- FieldEggCarry event (server-authoritative)
 	if carried_item(baseline) then return true end
 	if held_label() then return true end
 	if prompt and not prompt.Parent then return true end
@@ -1294,7 +1325,12 @@ local function fresh_prompt(e, radius)
 	return best
 end
 
-local function grab(e, baseline)
+local function grab(e, baseline, strict)
+	local function got(p)
+		-- strict: the server must report THIS egg (FieldEggCarry Uid) as carried
+		if strict and e.uid then return S.carry.on and S.carry.uid == e.uid end
+		return holding(baseline, p)
+	end
 	for attempt = 1, GAME.grab_tries do
 		if S.abort or not S.alive or not char_ok() then return false end
 		local p = fresh_prompt(e, GAME.prompt_radius) or fresh_prompt(e, GAME.prompt_radius * 2)
@@ -1306,7 +1342,7 @@ local function grab(e, baseline)
 			if not go(CFrame.new(at + Vector3.new(0, GAME.hover, 0))) then return false end
 			task.wait(0.1)
 			local fired = fire_prompt(p)
-			if wait_until(function() return holding(baseline, p) end, 1.4) then
+			if wait_until(function() return got(p) end, 1.4) then
 				S.held_tool = carried_item(baseline)
 				log("grab ok: %s try=%d fired=%s item=%s", tostring(e.name), attempt, tostring(fired),
 					S.held_tool and S.held_tool.Name or "(no tool - label/prompt signal)")
@@ -1318,7 +1354,7 @@ local function grab(e, baseline)
 				if rf and rf:IsA("RemoteFunction") then
 					local ok, res = pcall(function() return rf:InvokeServer(e.uid) end)
 					log("carry rf(uid) ok=%s res=%s", tostring(ok), ser(res))
-					if wait_until(function() return holding(baseline, nil) end, 1.0) then
+					if wait_until(function() return got(nil) end, 1.0) then
 						S.held_tool = carried_item(baseline)
 						return true
 					end
@@ -1442,7 +1478,13 @@ local function deliver(baseline)
 	if not ok then log("safe zone drop/regrab: %s (continuing)", why) end
 	if S.abort or not char_ok() then return false, "aborted or died" end
 	if not go(S.base_cf) then return false, "move to base failed" end
+	local uid = S.carry.uid
+	if uid and wait_until(function() return S.gone[uid] ~= nil end, 4) then
+		log("delivered: FieldEggGone(%s)", tostring(uid))
+		return true
+	end
 	if not holding(baseline) then return false, "egg not held on arrival at base" end
+	log("at base, no FieldEggGone for %s within 4s (still carrying)", tostring(uid))
 	return true
 end
 
@@ -1502,7 +1544,9 @@ local function find_match(eggs)
 	for _, e in ipairs(eggs) do
 		local blocked = S.skip[e.key] and S.skip[e.key] > os.clock()
 		local dist = (h and e.pos) and (e.pos - h.Position).Magnitude or 9999
-		local value_ok = (e.income ~= nil and e.income >= min_inc) or (e.income == nil and min_inc == 0)
+		local value_ok = (e.income ~= nil and amount_ok(e.income, cfg.match_min, cfg.match_max))
+			or (e.income == nil and min_inc == 0 and (parse_amount(cfg.match_max) or 0) == 0)
+		if cfg.only_mut and not (e.muts and e.muts ~= "") then value_ok = false end
 		if e.holder ~= lp and not blocked and dist > 8 and value_ok
 			and tier_ok(e.egg and e.egg.rarity, cfg.match_tier)
 			and (not e.holder or cfg.bat_holders) then
@@ -1554,6 +1598,29 @@ local function run_steal(egg)
 		end
 		ui.status(("Stealing %s %s/s"):format(tostring(egg.name), fmt(egg.income)))
 		local baseline = snapshot()
+		-- pre-grab (as seen in a third-party script): take the egg nearest to you first, then jump to the wanted egg.
+		-- UNVERIFIED mechanics: every step is logged so the result shows what the server accepts.
+		if cfg.pregrab and egg.uid and snap.ok_once then
+			local h, near, bd = hrp(), nil, nil
+			for _, o in ipairs(snap.list) do
+				if o.uid ~= egg.uid and o.pos and h and not (S.skip[o.key] and S.skip[o.key] > os.clock()) then
+					local d = (o.pos - h.Position).Magnitude
+					if not bd or d < bd then near, bd = o, d end
+				end
+			end
+			if near and grab(near, baseline) then
+				log("pregrab: holding %s (%s), jumping to %s", tostring(near.name), tostring(near.uid), tostring(egg.name))
+				if grab(egg, baseline, true) then
+					return deliver(baseline)
+				end
+				log("pregrab: target not accepted while carrying, dropping and retrying clean")
+				do_drop(baseline)
+				task.wait(0.3)
+				if not grab(egg, baseline, true) then return false, "grab failed after pregrab" end
+				return deliver(baseline)
+			end
+			log("pregrab skipped (no nearby egg could be grabbed), grabbing target directly")
+		end
 		if not grab(egg, baseline) then return false, "grab failed" end
 		return deliver(baseline)
 	end)
@@ -1601,9 +1668,10 @@ local function sweep_pass(e)
 	local min_inc = parse_amount(cfg.sweep_min) or 0
 	if e.income == nil then
 		if not cfg.sweep_unknown then return false end
-	elseif e.income < min_inc then
+	elseif not amount_ok(e.income, cfg.sweep_min, cfg.sweep_max) then
 		return false
 	end
+	if cfg.only_mut and not (e.muts and e.muts ~= "") then return false end
 	if cfg.sweep_tier ~= "any" then
 		if e.egg then
 			if not tier_ok(e.egg.rarity, cfg.sweep_tier) then return false end
@@ -2028,7 +2096,10 @@ local function find_safe_zone()
 			end
 		end
 	end
-	if not best then return nil end
+	if not best then
+		log("safe zone label not found, using hint from captured log (unverified)")
+		return ground_cf(GAME.safe_hint)
+	end
 	return ground_cf(best)
 end
 
@@ -2306,9 +2377,9 @@ local function make_pool(container, base_order)
 			local r = pool.get(i)
 			local rarity = d.rarity or (d.egg and d.egg.rarity)
 			local col = TIER_COLOR[rarity or ""] or Color3.fromRGB(116, 112, 150)
-			local nm = tostring(d.name or "Egg")
+			local nm = ((d.muts and d.muts ~= "") and (d.muts .. " ") or "") .. tostring(d.name or "Egg")
 			r.icon.BackgroundColor3 = col
-			r.ini.Text = nm:sub(1, 1):upper()
+			r.ini.Text = tostring(d.name or "E"):sub(1, 1):upper()
 			r.ini.TextColor3 = C.white
 			r.name.Text = nm
 			r.name.TextColor3 = name_by_tier and col or C.white
@@ -2320,7 +2391,7 @@ local function make_pool(container, base_order)
 			local zone = (d.zone and d.zone.name) or d.biome or "?"
 			if kind == "here" then
 				local who = d.holder and ("held by " .. (type(d.holder) == "string" and d.holder or d.holder.Name)) or "free"
-				r.meta.Text = ("%s | %s | %s%s"):format(zone, rarity or "unknown", who, (d.muts and d.muts ~= "") and (" | " .. d.muts) or "")
+				r.meta.Text = ("%s | %s | %s%s"):format(zone, rarity or "unknown", who, d.scale and ((" | size x%.2f"):format(d.scale)) or "")
 				local gone
 				if d.uid then gone = snap.ok_once and not snap.by_uid[d.uid] else gone = d.prompt and not d.prompt.Parent end
 				if gone then
@@ -2383,17 +2454,32 @@ do
 		Font = Enum.Font.GothamBold, TextSize = 12, ClearTextOnFocus = true, Text = "", BorderSizePixel = 0,
 	}, fr)
 	corner(F.min, 6)
-	local function min_text() F.min.Text = ("Min %s/s"):format(tostring(cfg.match_min):upper()) end
+	local function min_text()
+		local lo, hi = tostring(cfg.match_min):upper(), tostring(cfg.match_max)
+		F.min.Text = ((parse_amount(hi) or 0) > 0) and ("%s-%s/s"):format(lo, hi:upper()) or ("Min %s/s"):format(lo)
+	end
 	F.min_refresh = min_text
 	F.min.FocusLost:Connect(function()
 		local t = F.min.Text:gsub("%s", ""):gsub("/[sS]$", "")
 		if t == "" then
 			-- untouched, keep the current value
-		elseif t == "0" or parse_amount(t) then
+		elseif t == "0" then
+			cfg.match_min, cfg.match_max = "0", "0"
+			save_cfg()
+		elseif parse_amount(t) then
 			cfg.match_min = t:lower()
 			save_cfg()
+		elseif t:sub(1, 1) == "<" and parse_amount(t:sub(2)) then
+			cfg.match_max = t:sub(2):lower()
+			save_cfg()
 		else
-			notify("Use values like 5b, 500m, 1.5t")
+			local a, b = t:match("^([%w%.]+)%-([%w%.]+)$")
+			if a and (a == "0" or parse_amount(a)) and parse_amount(b) then
+				cfg.match_min, cfg.match_max = a:lower(), b:lower()
+				save_cfg()
+			else
+				notify("Use 5b (min), <1b (max), 0-1b (range), 0 (reset)")
+			end
 		end
 		min_text()
 		ui.dirty()
@@ -2475,6 +2561,8 @@ do
 
 	add_section(L, "SWEEP FILTER")
 	add_input(L, "Min $/s (0 = all)", "sweep_min")
+	add_input(L, "Max $/s (0 = no limit)", "sweep_max")
+	add_toggle(L, "Only mutated eggs (Golden/Silver/...)", "only_mut", function() ui.dirty() end)
 	add_cycle(L, "Min rarity", "sweep_tier", TIER_OPTIONS, nil, function(v) return v == "any" and "Any" or v end)
 	add_cycle(L, "Steal order", "sweep_order", { "Zone", "Value", "Nearest" })
 	add_toggle(L, "Include eggs with unreadable $/s", "sweep_unknown")
@@ -2563,6 +2651,7 @@ do
 	add_toggle(L, "Highlight + tag eggs", "highlight")
 	add_toggle(L, "Show eggs with unknown $/s", "show_unknown", function() ui.dirty() end)
 	add_toggle(L, "Remote carry fallback (uid)", "try_carry_remote")
+	add_toggle(L, "Pre-grab nearest egg, then jump to target", "pregrab")
 	add_toggle(L, "Anti-AFK", "anti_afk", function(v)
 		if v and typeof(getconnections) == "function" then
 			pcall(function()
@@ -2579,6 +2668,13 @@ do
 		if v then spy_install() end
 	end)
 	add_button(L, "Probe world  (copies to clipboard)", C.blue, function() task.spawn(probe_world) end)
+	add_button(L, "Apply route hints from log (safe + base)", C.blue, function()
+		S.safe_cf, S.base_cf = ground_cf(GAME.safe_hint), ground_cf(GAME.base_hint)
+		cfg.safe, cfg.base = { S.safe_cf:GetComponents() }, { S.base_cf:GetComponents() }
+		save_cfg()
+		ui.sync()
+		notify("Route hints applied. Base is plot-specific: re-set it on your own plot.")
+	end)
 	add_button(L, "Probe snapshot remotes", C.blue, function() task.spawn(probe_snapshots) end)
 	add_button(L, "Probe data modules  (income source)", C.blue, function() task.spawn(snap.probe_modules) end)
 	add_button(L, "Refresh snapshot now", C.grey, function()
@@ -2681,7 +2777,7 @@ end
 local function live_filtered()
 	local rows = {}
 	for _, e in ipairs(S.live) do
-		if row_passes(e.income, e.income == nil, e.egg and e.egg.rarity) then rows[#rows + 1] = e end
+		if row_passes(e.income, e.income == nil, e.egg and e.egg.rarity, e.muts) then rows[#rows + 1] = e end
 	end
 	return sort_rows(rows, cfg.sort)
 end
