@@ -18,7 +18,7 @@ genv.RADAR_BOOT = nil
 
 local RADAR = {
 	version = "v15",
-	place_id = 10563114921,
+	place_id = 80978566387592, -- VERIFIED by probe log (start place is 10563114921)
 	self_url = "https://raw.githubusercontent.com/farxx-pixel/Luascripts/main/radar.lua",
 	bg_url = "https://raw.githubusercontent.com/farxx-pixel/Luascripts/main/bg.png",
 	cfg_file = "radar_cfg.json",
@@ -77,7 +77,7 @@ local cfg = {
 	self_url = "", bg_on = true, base = nil, safe = nil,
 	sort = "Value", finder_tab = "Here", sweep_min = "0", sweep_tier = "any",
 	sweep_order = "Zone", sweep_zones = "all", sweep_unknown = true, sweep_loop = false,
-	weapon = "", log_remotes = false, show_rooms = true,
+	weapon = "", log_remotes = false, show_rooms = true, show_unknown = true, try_carry_remote = true,
 }
 
 local SUFFIX = { [""] = 1, k = 1e3, m = 1e6, b = 1e9, t = 1e12, qa = 1e15, qi = 1e18 }
@@ -190,6 +190,12 @@ local function match_egg(text)
 	for _, e in ipairs(EGG_DB) do
 		if hay:find(e.key, 1, true) then return e end
 	end
+	-- spaceless fallback: "FennecFox" -> Fennec (names of 5+ letters only)
+	local flat = hay:gsub("%s", "")
+	for _, e in ipairs(EGG_DB) do
+		local k = e.key:gsub("%s", "")
+		if #k >= 5 and flat:find(k, 1, true) then return e end
+	end
 end
 
 local function tier_ok(rarity, min_tier)
@@ -201,6 +207,7 @@ end
 local function zone_from_text(s)
 	if type(s) ~= "string" or s == "" then return nil end
 	local k = zk(s)
+	if k == "lightdark" then k = "angelsdemons" end -- AreaId "Light Dark" (VERIFIED in snapshot) = Angels & Demons
 	if ZONE_BY_KEY[k] then return ZONE_BY_KEY[k] end
 	for _, z in ipairs(ZONES) do
 		if #k >= 4 and (k:find(z.key, 1, true) or z.key:find(k, 1, true)) then return z end
@@ -518,10 +525,10 @@ end
 local near_cache = setmetatable({}, { __mode = "k" })
 
 -- Field eggs: anchored on the verified CarryAreaEgg prompts.
-local function collect_field()
+local function collect_field_prompts()
 	local out, seen_root = {}, {}
 	for p in pairs(prompts) do
-		if p.Parent and p:IsDescendantOf(workspace) and p.Enabled and is_steal_prompt(p) and not is_in_base(p) then
+		if p.Parent and p:IsDescendantOf(workspace) and is_steal_prompt(p) and not is_in_base(p) then
 			local pos = prompt_pos(p)
 			if pos then
 				local slot = nearest_slot(pos)
@@ -601,6 +608,154 @@ local function collect_held()
 	return out
 end
 
+
+local function net_child(name)
+	local node = game
+	for _, n in ipairs(GAME.net_root) do node = node and node:FindFirstChild(n) end
+	return node and node:FindFirstChild(name) or nil
+end
+
+-- Server snapshot (VERIFIED): RF/EggWorld/AskFieldEggSnapshot() -> { Records = { {Uid, AssetCategory, AreaId, NestId, BoundsCFrame, Mutations...} }, ServerTime }
+local snap = {
+	list = {}, by_uid = {}, ts = 0, ok_once = false, err = nil, busy = false, total = 0,
+	income = {}, income_n = 0, income_note = "not searched yet", income_started = false,
+}
+
+local function snap_pos(v)
+	if typeof(v) == "CFrame" then return v.Position end
+	if typeof(v) == "Vector3" then return v end
+end
+
+function snap.estimate(name)
+	local hit = snap.income[zk(name)]
+	return hit and hit.base or nil
+end
+
+function snap.fetch()
+	local rf = net_child(GAME.rf_snapshot)
+	if not (rf and rf:IsA("RemoteFunction")) then
+		snap.err = "snapshot remote missing"
+		return false
+	end
+	local done, ok, res = false, false, nil
+	task.spawn(function()
+		ok, res = pcall(function() return rf:InvokeServer() end)
+		done = true
+	end)
+	local t0 = os.clock()
+	while not done and os.clock() - t0 < 6 do task.wait(0.05) end
+	if not done then
+		snap.err = "snapshot timeout"
+		return false
+	end
+	if not ok or type(res) ~= "table" or type(res.Records) ~= "table" then
+		snap.err = "snapshot bad result: " .. ser(res, 0, 2, 4)
+		return false
+	end
+	local list, by_uid = {}, {}
+	for _, r in pairs(res.Records) do
+		if type(r) == "table" and r.Uid and (r.State == nil or r.State == "Slot") then
+			local name = tostring(r.AssetCategory or "?")
+			local egg = match_egg(name)
+			local zone = zone_from_text(r.AreaId) or (egg and ZONE_BY_KEY[zk(egg.biome)])
+			local muts = {}
+			if type(r.Mutations) == "table" then
+				for _, m in ipairs(r.Mutations) do muts[#muts + 1] = tostring(m) end
+			end
+			local e = {
+				uid = r.Uid, key = r.Uid, field = true, rec = r, name = name, egg = egg, zone = zone,
+				zone_txt = r.AreaId, slot_no = tonumber(tostring(r.NestId or ""):match("%d+")),
+				pos = snap_pos(r.BottomCFrame) or snap_pos(r.BoundsCFrame), muts = table.concat(muts, " + "),
+				scale = r.AssetScale, income = snap.estimate(name), parasite = r.HasParasite,
+			}
+			e.est = e.income ~= nil
+			e.text = (e.muts ~= "" and (e.muts .. " ") or "") .. name
+			if e.pos then
+				list[#list + 1] = e
+				by_uid[e.uid] = e
+			end
+		end
+	end
+	snap.list, snap.by_uid, snap.ts, snap.ok_once, snap.err, snap.total = list, by_uid, os.clock(), true, nil, #list
+	return true
+end
+
+function snap.present(e)
+	if not e.uid then return e.prompt ~= nil and e.prompt.Parent ~= nil end
+	if not snap.fetch() then return true end -- cannot verify, let the grab attempt decide
+	return snap.by_uid[e.uid] ~= nil
+end
+
+local DATA_WORDS = { "pet", "egg", "asset", "income", "animal", "creature", "config", "data", "rarity", "mutation", "catalog", "stat", "monster" }
+function snap.wanted(m)
+	local p = m:GetFullName():lower()
+	if p:find("networking", 1, true) or p:find("analytics", 1, true) or p:find("fastflags", 1, true) or p:find("abtests", 1, true) then
+		return false
+	end
+	for _, w in ipairs(DATA_WORDS) do
+		if p:find(w, 1, true) then return true end
+	end
+	return false
+end
+
+-- Looks through the game's own data modules for a per-pet table with an income-like number. Read-only.
+function snap.discover()
+	local names = {}
+	for _, e in ipairs(EGG_DB) do names[zk(e.name)] = true end
+	for _, e in ipairs(snap.list) do names[zk(e.name)] = true end
+	local nodes, mods, found = 0, 0, 0
+	local INC = { "income", "cash", "money", "persec", "earn", "yield", "mps", "production", "rate" }
+	local function is_inc(k)
+		local l = tostring(k):lower()
+		for _, w in ipairs(INC) do
+			if l:find(w, 1, true) then return true end
+		end
+		return false
+	end
+	local function walk(t, depth, visited, path)
+		if depth > 5 or visited[t] or nodes > 20000 then return end
+		visited[t] = true
+		for k, v in pairs(t) do
+			nodes += 1
+			if type(v) == "table" then
+				if type(k) == "string" and names[zk(k)] and not snap.income[zk(k)] then
+					for fk, fv in pairs(v) do
+						if type(fk) == "string" and type(fv) == "number" and is_inc(fk) then
+							snap.income[zk(k)] = { base = fv, field = fk, src = path }
+							found += 1
+							break
+						end
+					end
+				end
+				walk(v, depth + 1, visited, path .. "." .. tostring(k))
+			end
+		end
+	end
+	for _, m in ipairs(game:GetService("ReplicatedStorage"):GetDescendants()) do
+		if m:IsA("ModuleScript") and mods < 150 and snap.wanted(m) then
+			mods += 1
+			local ok, res = pcall(require, m)
+			if ok and type(res) == "table" then pcall(walk, res, 0, {}, m.Name) end
+		end
+	end
+	snap.income_n = found
+	snap.income_note = ("scanned %d modules, %d pets with an income field"):format(mods, found)
+	log("income discovery: %s", snap.income_note)
+	for _, e in ipairs(snap.list) do
+		e.income = snap.estimate(e.name)
+		e.est = e.income ~= nil
+	end
+end
+
+local function collect_field()
+	if snap.ok_once then
+		local out = {}
+		for _, e in ipairs(snap.list) do out[#out + 1] = e end
+		return out
+	end
+	return collect_field_prompts()
+end
+
 local function scan_eggs(with_held)
 	local out = collect_field()
 	if with_held then
@@ -650,6 +805,15 @@ end
 
 local function scan_here()
 	wait_loaded()
+	for attempt = 1, 3 do
+		if snap.fetch() then break end
+		log("snapshot attempt %d failed: %s", attempt, tostring(snap.err))
+		task.wait(1)
+	end
+	if not snap.income_started then
+		snap.income_started = true
+		task.spawn(snap.discover)
+	end
 	local eggs = scan_eggs(cfg.bat_holders)
 	for k, e in pairs(seen) do
 		if e.job == game.JobId or os.time() - e.ts > RADAR.ttl then seen[k] = nil end
@@ -659,7 +823,7 @@ local function scan_here()
 	for i, e in ipairs(eggs) do
 		seen[game.JobId .. "|" .. i] = {
 			job = game.JobId, name = e.name, income = e.income or 0, unknown_income = e.income == nil,
-			mult = e.mult, rarity = e.egg and e.egg.rarity or nil, biome = e.zone and e.zone.name or (e.egg and e.egg.biome) or nil,
+			mult = e.mult, est = e.est, muts = e.muts, rarity = e.egg and e.egg.rarity or nil, biome = e.zone and e.zone.name or (e.egg and e.egg.biome) or nil,
 			gate = e.egg and e.egg.gate or nil, holder = e.holder and e.holder.Name or nil,
 			text = (e.text or ""):sub(1, 160), players = players, maxPlayers = maxp, ts = now,
 		}
@@ -692,7 +856,11 @@ end
 
 local function row_passes(income, unknown, rarity)
 	local min_inc = parse_amount(cfg.match_min) or 0
-	if not (unknown or (income or 0) >= min_inc) then return false end
+	if unknown then
+		if min_inc > 0 and not cfg.show_unknown then return false end
+	elseif (income or 0) < min_inc then
+		return false
+	end
 	return tier_ok(rarity, cfg.match_tier) or (rarity == nil and cfg.match_tier == "any")
 end
 
@@ -928,15 +1096,6 @@ local function join_job(job)
 end
 
 -- ===== remotes (read-only listeners + optional call capture) =====
-local function net_child(name)
-	local node = game
-	for _, n in ipairs(GAME.net_root) do
-		node = node and node:FindFirstChild(n)
-	end
-	if not node then return nil end
-	return node:FindFirstChild(name)
-end
-
 local spy = { installed = false, hooked = false }
 
 local function spy_record(self_inst, method, args)
@@ -975,6 +1134,7 @@ local function watch_events()
 		local re = net_child(name)
 		if re and re:IsA("RemoteEvent") then
 			S.connections[#S.connections + 1] = re.OnClientEvent:Connect(function(...)
+				snap.ts = 0
 				ui.dirty()
 				if cfg.log_remotes then
 					local parts = {}
@@ -1053,7 +1213,7 @@ end
 local function holding(baseline, prompt)
 	if carried_item(baseline) then return true end
 	if held_label() then return true end
-	if prompt and (not prompt.Parent or not prompt.Enabled) then return true end
+	if prompt and not prompt.Parent then return true end
 	return false
 end
 
@@ -1098,6 +1258,7 @@ local function fire_prompt(p)
 	if not (p and p.Parent) then return false end
 	local hold, los = p.HoldDuration, p.RequiresLineOfSight
 	pcall(function()
+		p.Enabled = true
 		p.HoldDuration = 0
 		p.RequiresLineOfSight = false
 	end)
@@ -1119,10 +1280,10 @@ end
 
 local function fresh_prompt(e, radius)
 	local p = e.prompt
-	if p and p.Parent and p.Enabled then return p end
+	if p and p.Parent then return p end
 	local best, bd
 	for q in pairs(prompts) do
-		if q.Parent and q.Enabled and is_steal_prompt(q) then
+		if q.Parent and is_steal_prompt(q) then
 			local pp = prompt_pos(q)
 			if pp and e.pos then
 				local d = (pp - e.pos).Magnitude
@@ -1152,6 +1313,17 @@ local function grab(e, baseline)
 				return true
 			end
 			log("grab miss: %s try=%d fired=%s hold=%.2f", tostring(e.name), attempt, tostring(fired), p.HoldDuration)
+			if cfg.try_remote_carry and e.uid then
+				local rf = net_child(GAME.rf_carry)
+				if rf and rf:IsA("RemoteFunction") then
+					local ok, res = pcall(function() return rf:InvokeServer(e.uid) end)
+					log("carry rf(uid) ok=%s res=%s", tostring(ok), ser(res))
+					if wait_until(function() return holding(baseline, nil) end, 1.0) then
+						S.held_tool = carried_item(baseline)
+						return true
+					end
+				end
+			end
 			e.pos = prompt_pos(p) or e.pos
 		end
 	end
@@ -1163,7 +1335,7 @@ end
 local function enabled_prompt_set()
 	local set = {}
 	for q in pairs(prompts) do
-		if q.Parent and q.Enabled and is_steal_prompt(q) then set[q] = true end
+		if q.Parent and is_steal_prompt(q) then set[q] = true end
 	end
 	return set
 end
@@ -1193,7 +1365,7 @@ local function regrab(baseline, before)
 		if not h then return false end
 		local target, td
 		for q in pairs(prompts) do
-			if q.Parent and q.Enabled and is_steal_prompt(q) then
+			if q.Parent and is_steal_prompt(q) then
 				local pp = prompt_pos(q)
 				if pp then
 					local d = (pp - h.Position).Magnitude
@@ -1204,7 +1376,7 @@ local function regrab(baseline, before)
 		end
 		if not target then
 			for q in pairs(prompts) do
-				if q.Parent and q.Enabled and is_steal_prompt(q) then
+				if q.Parent and is_steal_prompt(q) then
 					local pp = prompt_pos(q)
 					local d = pp and (pp - h.Position).Magnitude
 					if d and d <= 30 and (not td or d < td) then target, td = q, d end
@@ -1487,7 +1659,7 @@ local function sweep_once()
 	local function run_list(list, label)
 		for i, e in ipairs(list) do
 			if S.abort or not S.alive then return end
-			if e.prompt and e.prompt.Parent and e.prompt.Enabled and sweep_pass(e) then
+			if sweep_pass(e) and snap.present(e) then
 				S.sweep_info = ("%s  %d/%d  ok %d  fail %d"):format(label, i, #list, S.stats.ok, S.stats.fail)
 				ui.dirty()
 				ui.status("Sweep " .. S.sweep_info)
@@ -1611,7 +1783,8 @@ local function scan_loop()
 	if #pool < RADAR.pool_target and not pool_busy then task.spawn(refill_pool) end
 	while S.alive and cfg.scan_on do
 		if not scanned_here then
-			wait_ready()
+			wait_loaded()
+			task.wait(RADAR.settle_min)
 			if not (S.alive and cfg.scan_on) then break end
 			wait_until(char_ok, 8)
 			local eggs = scan_here()
@@ -1652,6 +1825,20 @@ local function probe_world()
 	for _, n in ipairs({ GAME.rf_drop, GAME.rf_carry, GAME.rf_snapshot, GAME.rf_live }) do
 		local r = net_child(n)
 		add("remote %s: %s", n, r and r.ClassName or "MISSING")
+	end
+
+	do
+		local zc, samples = {}, {}
+		for _, e in ipairs(snap.list) do
+			local zn = e.zone and e.zone.name or tostring(e.zone_txt)
+			zc[zn] = (zc[zn] or 0) + 1
+			if #samples < 6 then samples[#samples + 1] = ("%s/%s/%s est=%s"):format(e.name, zn, e.muts ~= "" and e.muts or "-", tostring(e.income)) end
+		end
+		local parts = {}
+		for k, v in pairs(zc) do parts[#parts + 1] = k .. "=" .. v end
+		add("SNAPSHOT ok=%s total=%d err=%s | per zone: %s", tostring(snap.ok_once), snap.total, tostring(snap.err), table.concat(parts, ", "))
+		add("   samples: %s", table.concat(samples, " ; "))
+		add("   income discovery: %s", snap.income_note)
 	end
 
 	local c = 0
@@ -1778,6 +1965,54 @@ local function probe_snapshots()
 	local copied = copy_text(text)
 	log("snapshot probe: clipboard=%s | %s", tostring(copied), text:sub(1, 300))
 	notify(copied and "Snapshot probe copied. Paste it to Yumi." or "Snapshot probe logged")
+	return text
+end
+
+snap.probe_modules = function()
+	local out = {}
+	local function add(f, ...) out[#out + 1] = (select("#", ...) > 0) and f:format(...) or f end
+	add("== data module probe %s | job %s ==", RADAR.version, game.JobId)
+	snap.discover()
+	add("income discovery: %s", snap.income_note)
+	for k, v in pairs(snap.income) do add("HIT %s base=%s field=%s src=%s", k, tostring(v.base), tostring(v.field), tostring(v.src)) end
+	local n = 0
+	for _, m in ipairs(game:GetService("ReplicatedStorage"):GetDescendants()) do
+		if m:IsA("ModuleScript") and snap.wanted(m) then
+			n += 1
+			if n > 60 then add("... more modules omitted") break end
+			local ok, res = pcall(require, m)
+			local keys = {}
+			if ok and type(res) == "table" then
+				for k in pairs(res) do
+					if #keys < 8 then keys[#keys + 1] = tostring(k) end
+				end
+			end
+			add("MODULE %s | require=%s | type=%s | keys=%s", m:GetFullName(), tostring(ok), ok and type(res) or tostring(res), table.concat(keys, ","))
+		end
+	end
+	local shown = 0
+	for _, e in ipairs(snap.list) do
+		if shown >= 4 then break end
+		shown += 1
+		local k = zk(e.name)
+		for _, m in ipairs(game:GetService("ReplicatedStorage"):GetDescendants()) do
+			if m:IsA("ModuleScript") and snap.wanted(m) then
+				local ok, res = pcall(require, m)
+				if ok and type(res) == "table" then
+					for key, v in pairs(res) do
+						if type(key) == "string" and zk(key) == k and type(v) == "table" then
+							add("ENTRY %s in %s = %s", e.name, m:GetFullName(), ser(v, 0, 3, 24))
+						end
+					end
+				end
+			end
+		end
+	end
+	local text = table.concat(out, "\n")
+	local copied = copy_text(text)
+	if has_fs then pcall(writefile, RADAR.probe_file .. ".modules.txt", text) end
+	log("module probe: %d lines, clipboard=%s", #out, tostring(copied))
+	notify(copied and "Module probe copied. Paste it to Yumi." or "Module probe logged")
 	return text
 end
 
@@ -2078,15 +2313,16 @@ local function make_pool(container, base_order)
 			r.name.Text = nm
 			r.name.TextColor3 = name_by_tier and col or C.white
 			local unknown = d.unknown_income or d.income == nil
-			local val = unknown and "$?/s" or ("$%s/s"):format(fmt(d.income))
+			local val = unknown and "$?/s" or ("%s$%s/s"):format(d.est and "~" or "", fmt(d.income))
 			local rich = ('<font color="#5CEB6E">%s</font>'):format(val)
 			if d.mult then rich ..= ('  <font color="#FFCE3C">x%.2f</font>'):format(d.mult) end
 			r.val.Text = rich
 			local zone = (d.zone and d.zone.name) or d.biome or "?"
 			if kind == "here" then
 				local who = d.holder and ("held by " .. (type(d.holder) == "string" and d.holder or d.holder.Name)) or "free"
-				r.meta.Text = ("%s | %s | %s"):format(zone, rarity or "unknown", who)
-				local gone = d.prompt and (not d.prompt.Parent or not d.prompt.Enabled)
+				r.meta.Text = ("%s | %s | %s%s"):format(zone, rarity or "unknown", who, (d.muts and d.muts ~= "") and (" | " .. d.muts) or "")
+				local gone
+				if d.uid then gone = snap.ok_once and not snap.by_uid[d.uid] else gone = d.prompt and not d.prompt.Parent end
 				if gone then
 					r.btn.Text, r.btn.BackgroundColor3 = "GONE", C.grey
 					r.act = nil
@@ -2195,11 +2431,11 @@ do
 	corner(F.dot, 4)
 	label(fr, { Text = "Live", Size = UDim2.fromOffset(40, 20), Position = UDim2.new(0, 24, 1, -21), TextSize = 11, TextColor3 = C.dim })
 	F.status = label(fr, {
-		Text = "Starting", Size = UDim2.new(1, -140, 0, 20), Position = UDim2.new(0, 62, 1, -21), TextSize = 11,
+		Text = "Starting", Size = UDim2.new(1, -170, 0, 20), Position = UDim2.new(0, 62, 1, -21), TextSize = 11,
 		Font = Enum.Font.GothamMedium, TextColor3 = C.dim, TextTruncate = Enum.TextTruncate.AtEnd,
 	})
 	F.count = label(fr, {
-		Text = "0 eggs", Size = UDim2.fromOffset(70, 20), AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -10, 1, -21),
+		Text = "0 eggs", Size = UDim2.fromOffset(90, 20), AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -10, 1, -21),
 		TextSize = 11, TextXAlignment = Enum.TextXAlignment.Right, TextColor3 = C.dim,
 	})
 end
@@ -2325,6 +2561,8 @@ do
 	add_toggle(L, "Bat eggs held by players", "bat_holders")
 	add_toggle(L, "Pause hop-scan after a steal", "pause_after_steal")
 	add_toggle(L, "Highlight + tag eggs", "highlight")
+	add_toggle(L, "Show eggs with unknown $/s", "show_unknown", function() ui.dirty() end)
+	add_toggle(L, "Remote carry fallback (uid)", "try_carry_remote")
 	add_toggle(L, "Anti-AFK", "anti_afk", function(v)
 		if v and typeof(getconnections) == "function" then
 			pcall(function()
@@ -2342,6 +2580,10 @@ do
 	end)
 	add_button(L, "Probe world  (copies to clipboard)", C.blue, function() task.spawn(probe_world) end)
 	add_button(L, "Probe snapshot remotes", C.blue, function() task.spawn(probe_snapshots) end)
+	add_button(L, "Probe data modules  (income source)", C.blue, function() task.spawn(snap.probe_modules) end)
+	add_button(L, "Refresh snapshot now", C.grey, function()
+		task.spawn(function() snap.fetch() ui.dirty() end)
+	end)
 	add_button(L, "Copy log", C.grey, function()
 		notify(copy_text(table.concat(LOG, "\n")) and "Log copied" or "No clipboard here")
 	end)
@@ -2386,7 +2628,7 @@ settings.gear.MouseButton1Click:Connect(function() show_panel(settings, false) e
 
 -- ===== state sync + rendering =====
 local gui_dirty = true
-local last_render = 0
+ui.last_render = 0
 
 ui.status = function(t)
 	local s = tostring(t)
@@ -2413,15 +2655,23 @@ ui.sync = function()
 	gui_dirty = true
 end
 
-local held_cache, held_ts = {}, 0
+ui.held_cache, ui.held_ts = {}, 0
 local function refresh_live()
+	if os.clock() - snap.ts > 3 and not snap.busy then
+		snap.busy = true
+		task.spawn(function()
+			pcall(snap.fetch)
+			snap.busy = false
+			ui.dirty()
+		end)
+	end
 	local list = collect_field()
 	if cfg.bat_holders then
-		if os.clock() - held_ts > 3 then
-			held_cache = collect_held()
-			held_ts = os.clock()
+		if os.clock() - ui.held_ts > 3 then
+			ui.held_cache = collect_held()
+			ui.held_ts = os.clock()
 		end
-		for _, e in ipairs(held_cache) do
+		for _, e in ipairs(ui.held_cache) do
 			if e.pos and e.root.Parent then list[#list + 1] = e end
 		end
 	end
@@ -2459,10 +2709,19 @@ local function render()
 			for i = #ping_rows, 1, -1 do items[#items + 1] = ping_rows[i] end
 		end
 		local n = F.pool.render(items, kind, false)
-		F.count.Text = ("%d eggs"):format(n)
+		F.count.Text = (cfg.finder_tab == "Here") and ("%d/%d eggs"):format(n, #S.live) or ("%d eggs"):format(n)
 		F.empty.Visible = n == 0
 		if n == 0 then
-			F.empty.Text = (cfg.finder_tab == "Here") and "No egg here matches the filters. Lower Min, set rarity to Any, or turn on Hop scan."
+			local here_msg
+			if snap.err and not snap.ok_once then
+				here_msg = "Snapshot failed: " .. tostring(snap.err)
+			elseif #S.live > 0 then
+				here_msg = ("%d eggs in this server, none match Min / rarity. Lower Min or set rarity to Any."):format(#S.live)
+				if snap.income_n == 0 then here_msg ..= " $/s is unreadable here: run Settings > Probe data modules and send it to Yumi." end
+			else
+				here_msg = "No eggs in this server right now. Turn on Hop scan."
+			end
+			F.empty.Text = (cfg.finder_tab == "Here") and here_msg
 				or (cfg.finder_tab == "Servers") and "Nothing scanned in other servers yet. Turn on Hop scan." or "No pings yet."
 		end
 		F.dot.BackgroundColor3 = cfg.scan_on and C.green or C.orange
@@ -2486,9 +2745,9 @@ task.spawn(function()
 			pcall(refresh_live)
 			gui_dirty = true
 		end
-		if gui.Enabled and (gui_dirty or os.clock() - last_render > 4) then
+		if gui.Enabled and (gui_dirty or os.clock() - ui.last_render > 4) then
 			gui_dirty = false
-			last_render = os.clock()
+			ui.last_render = os.clock()
 			pcall(render)
 		end
 		if log_dirty and settings.frame.Visible then
@@ -2523,16 +2782,16 @@ function ui.bg()
 	end)
 end
 
-local t_anim = 0
+ui.t_anim = 0
 S.connections[#S.connections + 1] = RunService.Heartbeat:Connect(function(dt)
 	if not gui.Enabled then return end
-	t_anim += dt
+	ui.t_anim += dt
 	for i, P in ipairs(panels) do
 		if P.frame.Visible then
-			P.glow_grad.Rotation = 90 + math.sin(t_anim * 0.25 + i) * 25
-			P.head_grad.Offset = Vector2.new(math.sin(t_anim * 0.8 + i) * 0.25, 0)
+			P.glow_grad.Rotation = 90 + math.sin(ui.t_anim * 0.25 + i) * 25
+			P.head_grad.Offset = Vector2.new(math.sin(ui.t_anim * 0.8 + i) * 0.25, 0)
 			if P.bg.Visible then
-				P.bg.Position = UDim2.fromScale(-0.08 + math.sin(t_anim * 0.2 + i) * 0.03, -0.08 + math.cos(t_anim * 0.17 + i) * 0.03)
+				P.bg.Position = UDim2.fromScale(-0.08 + math.sin(ui.t_anim * 0.2 + i) * 0.03, -0.08 + math.cos(ui.t_anim * 0.17 + i) * 0.03)
 			end
 		end
 	end
@@ -2647,6 +2906,7 @@ ui.bg()
 ui.sync()
 ui.status("Ready")
 finder.frame.Visible = true
+task.spawn(function() pcall(snap.fetch) ui.dirty() end)
 ui.dirty()
 
 if game.PlaceId ~= RADAR.place_id then
